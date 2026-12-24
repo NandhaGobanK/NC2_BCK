@@ -71,14 +71,11 @@ export interface WhatsAppOrderStatusInput {
 }
 
 export function getWhatsAppConfig() {
-  const accessToken = String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
-  const phoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
-  const verifyToken = String(process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
   return {
-    accessToken,
-    phoneNumberId,
-    verifyToken,
-    configured: Boolean(accessToken && phoneNumberId),
+    accessToken: '',
+    phoneNumberId: '',
+    verifyToken: '',
+    configured: false,
   };
 }
 
@@ -180,24 +177,6 @@ export function verifyWhatsAppWebhookToken(candidate: string): boolean {
   const b = Buffer.from(verifyToken, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
-}
-
-export function hashOtpCode(otp: string): { hash: string; salt: string } {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(otp, salt, 32).toString('hex');
-  return { hash, salt };
-}
-
-export function verifyOtpCode(otp: string, expectedHash: string, salt: string): boolean {
-  if (!otp || !expectedHash || !salt) return false;
-  try {
-    const derived = crypto.scryptSync(otp, salt, 32);
-    const expected = Buffer.from(expectedHash, 'hex');
-    if (derived.length !== expected.length) return false;
-    return crypto.timingSafeEqual(derived, expected);
-  } catch {
-    return false;
-  }
 }
 
 export function isPartialRefundAmount(refundAmount: unknown, totalAmount: unknown): boolean {
@@ -502,61 +481,6 @@ async function sendMetaWhatsAppPayload(
       errorMessage,
     };
   }
-}
-
-/**
- * Sends a 6-digit login OTP using the Meta Authentication template
- * `neydhal_login_otp` (en_US) with the OTP in both body and copy-code button.
- */
-export async function sendWhatsAppLoginOtp(params: {
-  phone: string;
-  otp: string;
-}): Promise<WhatsAppSendResult> {
-  const to = normalizeWhatsAppPhone(params.phone);
-  const code = sanitizeWhatsAppParam(params.otp, '', 10).replace(/\D+/g, '');
-  if (!to) {
-    return {
-      ok: false,
-      messageId: '',
-      templateName: 'neydhal_login_otp',
-      errorCode: 'INVALID_PHONE',
-      errorMessage: 'Invalid phone number for WhatsApp OTP delivery.',
-    };
-  }
-  if (!/^\d{6}$/.test(code)) {
-    return {
-      ok: false,
-      messageId: '',
-      templateName: 'neydhal_login_otp',
-      errorCode: 'INVALID_OTP',
-      errorMessage: 'OTP must be a 6-digit code.',
-    };
-  }
-
-  return sendMetaWhatsAppPayload(
-    {
-      messaging_product: 'whatsapp',
-      to,
-      type: 'template',
-      template: {
-        name: 'neydhal_login_otp',
-        language: { code: 'en_US' },
-        components: [
-          {
-            type: 'body',
-            parameters: [{ type: 'text', text: code }],
-          },
-          {
-            type: 'button',
-            sub_type: 'url',
-            index: '0',
-            parameters: [{ type: 'text', text: code }],
-          },
-        ],
-      },
-    },
-    'neydhal_login_otp'
-  );
 }
 
 /**

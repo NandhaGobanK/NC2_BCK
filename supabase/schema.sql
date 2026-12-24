@@ -350,12 +350,18 @@ alter table public.customer_users add column if not exists avatar_url text not n
 alter table public.customer_users add column if not exists saved_addresses jsonb not null default '[]'::jsonb;
 alter table public.customer_users add column if not exists bag_items jsonb not null default '[]'::jsonb;
 alter table public.customer_users add column if not exists session_version integer not null default 1;
+alter table public.customer_users add column if not exists deletion_requested_at timestamptz null;
+alter table public.customer_users add column if not exists deletion_scheduled_for timestamptz null;
+alter table public.customer_users add column if not exists deleted_at timestamptz null;
 
 create unique index if not exists idx_customer_users_whatsapp on public.customer_users (whatsapp_number);
 create index if not exists idx_customer_users_lower_email on public.customer_users (lower(email)) where email <> '';
 create index if not exists idx_customer_users_lower_google_email on public.customer_users (lower(google_email)) where google_email <> '';
 create index if not exists idx_customer_users_google_sub on public.customer_users (google_sub) where google_sub <> '';
 create unique index if not exists idx_customer_users_unique_google_sub on public.customer_users (google_sub) where google_sub <> '';
+create index if not exists idx_customer_users_deletion_scheduled
+  on public.customer_users (deletion_scheduled_for)
+  where deletion_requested_at is not null and deleted_at is null;
 
 -- 7D. CUSTOMER SESSIONS (Active Sessions & Refresh Tokens)
 create table if not exists public.customer_sessions (
@@ -1080,24 +1086,7 @@ create trigger trg_manual_gst_invoices_updated_at
 alter table public.manual_gst_invoices enable row level security;
 grant all on table public.manual_gst_invoices to service_role;
 
--- 13. WHATSAPP OTP AUTHENTICATION RECORDS
-create table if not exists public.whatsapp_otps (
-  id text primary key,
-  phone text not null,
-  otp_hash text not null,
-  otp_salt text not null,
-  purpose text not null default 'login' check (purpose in ('login', 'recovery', 'link')),
-  expires_at timestamptz not null,
-  attempts integer not null default 0 check (attempts >= 0),
-  used_at timestamptz null,
-  request_ip text not null default '',
-  created_at timestamptz not null default now()
-);
+-- 13. WHATSAPP OTP AUTHENTICATION (RETIRED)
+-- Customer authentication uses Google OAuth 2.0 Direct exclusively.
+-- The legacy public.whatsapp_otps table is no longer created or queried by the app.
 
-create index if not exists idx_whatsapp_otps_phone_created
-  on public.whatsapp_otps (phone, created_at desc);
-create index if not exists idx_whatsapp_otps_expires_at
-  on public.whatsapp_otps (expires_at);
-
-alter table public.whatsapp_otps enable row level security;
-grant all on table public.whatsapp_otps to service_role;

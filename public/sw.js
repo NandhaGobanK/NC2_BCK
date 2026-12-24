@@ -1,5 +1,5 @@
 /* Neydhal Clothing Customer Storefront Service Worker (scope: '/') */
-const STORE_CACHE_NAME = 'neydhal-store-pwa-v26';
+const STORE_CACHE_NAME = 'neydhal-store-pwa-v30';
 const DEFAULT_ICON = '/pwa-192x192.png';
 const DEFAULT_BADGE = '/push-badge-96x96.png';
 const STORE_PRECACHE_URLS = [
@@ -18,6 +18,7 @@ const STORE_PRECACHE_URLS = [
   '/wishlist.html',
   '/my-orders.html',
   '/policies.html',
+  '/account-deletion.html',
   '/favicon.ico',
   '/manifest.webmanifest',
   '/storefront-pwa.js',
@@ -169,8 +170,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Storefront PWA script & manifest: always network-first so UI updates appear immediately
-  if (pathname === '/storefront-pwa.js' || pathname === '/storefront-wishlist.js' || pathname === '/manifest.webmanifest') {
+  // Storefront PWA script, nav drawer & manifest: always network-first so UI updates appear immediately
+  if (
+    pathname === '/storefront-pwa.js' ||
+    pathname === '/storefront-wishlist.js' ||
+    pathname === '/storefront-nav-drawer.js' ||
+    pathname === '/manifest.webmanifest'
+  ) {
     event.respondWith(
       fetch(req, { cache: 'no-cache' })
         .then((res) => {

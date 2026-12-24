@@ -1,13 +1,13 @@
 # WhatsApp Cloud API Templates Guide (Meta Approval)
 
-This guide contains the **exact Meta-compliant Utility & Authentication templates** configured in `lib/whatsapp.ts`, `server.ts`, and `admin.html`. Every template is designed for direct copy-paste submission in **Meta Business Suite → WhatsApp Manager → Message Templates**.
+This guide contains the **exact Meta-compliant Utility templates** configured in `lib/whatsapp.ts`, `server.ts`, and `admin.html`. Every template is designed for direct copy-paste submission in **Meta Business Suite → WhatsApp Manager → Message Templates**.
 
 ---
 
 ## Meta Compliance Rules Built Into These Templates
 
 - **Category:** `UTILITY` (strictly transactional, zero promotional copy)
-- **Language:** `en` (**English**) for the 5 order templates (`neydhal_login_otp` remains `en_US` unless approved under `en`)
+- **Language:** `en` (**English**) for the 5 order templates
 - **Zero newlines/tabs inside variable values:** Line breaks live in the template body itself. Multiple order items inside `{{3}}` are joined on one line with ` | ` (Meta rejects variables containing `\n`, `\r`, or `\t` with error `132018`).
 - **No leading/trailing variables or adjacent variables:** Every variable is anchored by static text labels and ends with a full static sentence.
 - **Dynamic Track Order CTA Button:** Tracking URLs use Meta's **Visit Website → Dynamic URL** button (`https://www.neydhalclothing.in/my-orders.html?order={{1}}`) instead of placing raw URLs inside body parameters (higher approval rate for Utility templates).
@@ -24,7 +24,6 @@ This guide contains the **exact Meta-compliant Utility & Authentication template
 | 3 | **Cancelled** | `neydhal_order_cancelled` | `UTILITY` | `en` | 8 (`{{1}}`–`{{8}}`) | Dynamic URL (`Track Order`) |
 | 4 | **Refund Initiated (Full)** | `neydhal_order_refund_initiated` | `UTILITY` | `en` | 9 (`{{1}}`–`{{9}}`) | Dynamic URL (`Track Order`) |
 | 5 | **Partial Refund Initiated** | `neydhal_order_partial_refund` | `UTILITY` | `en` | 11 (`{{1}}`–`{{11}}`) | Dynamic URL (`Track Order`) |
-| 6 | **Login / Account Linking OTP** | `neydhal_login_otp` | `AUTHENTICATION` | `en_US` | 1 (`{{1}}`) | Copy Code button (`{{1}}`) |
 
 > Internal packing steps (*Yet to be packed*, *Packed and Ready to Dispatch*) do **not** send WhatsApp messages.
 > When a refund amount entered in the Admin Refund Modal is less than the order total, the app automatically switches from `neydhal_order_refund_initiated` to `neydhal_order_partial_refund`.
@@ -292,26 +291,11 @@ A partial refund has been initiated for your order and will reflect in your orig
 
 ---
 
-## 6. Authentication OTP — `neydhal_login_otp`
-
-- **Name:** `neydhal_login_otp`
-- **Category:** `Authentication`
-- **Language:** `English (US)` (`en_US`)
-- **Code delivery setup:** One-time password with **Copy Code** button
-- **Body (Meta preset):**
-  ```text
-  {{1}} is your verification code. For your security, do not share this code.
-  ```
-- **Expiration warning:** Enable (`5 minutes`)
-- **Sample `{{1}}`:** `482910`
-
----
-
 ## Meta Submission & Go-Live Checklist
 
-1. Create all **5 Utility templates** (`neydhal_order_confirmed`, `neydhal_order_dispatched`, `neydhal_order_cancelled`, `neydhal_order_refund_initiated`, `neydhal_order_partial_refund`) plus `neydhal_login_otp` using **English (US)** (`en_US`).
+1. Create all **5 Utility templates** (`neydhal_order_confirmed`, `neydhal_order_dispatched`, `neydhal_order_cancelled`, `neydhal_order_refund_initiated`, `neydhal_order_partial_refund`) using **English** (`en`).
 2. Add the **Dynamic URL button** (`Track Order` → `https://www.neydhalclothing.in/my-orders.html?order={{1}}`) on all 5 order templates—if omitted, Meta rejects sends with error `132000`.
 3. Paste the exact sample values from each table above when submitting for review.
 4. Keep the webhook URL at `https://www.neydhalclothing.in/api/whatsapp/webhook` and subscribe to **`messages`**.
-5. Ensure `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_VERIFY_TOKEN` are set in Vercel Production env vars.
-6. Run the updated `supabase/schema.sql` (`public.whatsapp_otps` and `whatsapp_*` columns on `public.orders`).
+5. Run the updated `supabase/schema.sql` (`whatsapp_*` columns on `public.orders`).
+

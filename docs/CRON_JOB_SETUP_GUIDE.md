@@ -110,3 +110,34 @@ If your domain runs behind Cloudflare (see `docs/CLOUDFLARE_R2_CDN_GUIDE.md`):
 | **`405 Method Not Allowed`** | Request method in `cron-job.org` was set to `POST`. | Change the Request method under **ADVANCED** in `cron-job.org` to **`GET`**. |
 | **`500 Internal Server Error`** | Database connection issue or upstream ST Courier failure. | Check **Vercel → Project → Logs** for `[ST Courier Cron] Refresh failed:` details. |
 | **`504` / Timeout** | Too many active AWBs taking longer than Vercel/cron timeout. | Vercel Hobby functions have a 10s default (up to 60s max) execution limit, and each AWB waits 600ms between requests. Keep `cron-job.org` timeout at `30s` and check Vercel Logs if active dispatched shipments exceed ~15–20 simultaneously. |
+
+---
+
+## 7. Job 2: Daily Account Deletion Purge (`/api/cron/purge-deleted-accounts`)
+
+Create a **second** free job on `cron-job.org` using the exact same `CRON_SECRET` to permanently purge accounts whose 15-day restore window has expired (accounts where the customer signed back in within 15 days are marked `restored` and skipped automatically):
+
+### Common Settings
+* **Title:** `Neydhal Daily Account Deletion Purge`
+* **URL:**
+  ```text
+  https://www.neydhalclothing.in/api/cron/purge-deleted-accounts
+  ```
+* **Execution schedule:** Once daily (e.g., **Every day at `03:00` IST** / cron `0 3 * * *` in `Asia/Kolkata`).
+* **Enabled:** **ON**
+
+### Advanced Settings
+1. **Request method:** **`GET`**
+2. **Headers:**
+   * **Key:** `Authorization`
+   * **Value:** `Bearer YOUR_CRON_SECRET`
+3. **Request timeout:** `30` seconds.
+
+### Expected Test Response (`200 OK`)
+```json
+{
+  "ok": true,
+  "purgedCount": 0
+}
+```
+

@@ -21,7 +21,7 @@ By using our website or app, you agree to:
 - Use it only for lawful purposes and in accordance with these Terms.
 - Provide accurate, current contact and delivery information when registering or placing an order.
 - Not misuse, disrupt, or attempt to gain unauthorized access to our website, APIs, customer data, or servers.
-- Not send automated, scraped, or excessive requests. To protect service availability, repeated actions (such as OTP requests, sign-in attempts, or order-tracking lookups) may be temporarily rate-limited.
+- Not send automated, scraped, or excessive requests. To protect service availability, repeated actions (such as sign-in attempts or order-tracking lookups) may be temporarily rate-limited.
 
 ## 4. Retail (B2C) Orders, B2B Inquiries & Payments
 
@@ -32,7 +32,7 @@ By using our website or app, you agree to:
 
 ## 5. Order Updates, Tracking & GST Billing
 
-- **WhatsApp Notifications:** By providing your WhatsApp mobile number during account sign-in or checkout, you consent to receive transactional messages such as login OTPs and order updates (*Confirmed and Paid*, *Dispatched*, *Cancelled*, *Refund Initiated*, and *Partial Refund Initiated*).
+- **WhatsApp Notifications:** By providing your WhatsApp mobile number during account sign-in or checkout, you consent to receive transactional order updates (*Confirmed and Paid*, *Dispatched*, *Cancelled*, *Refund Initiated*, and *Partial Refund Initiated*).
 - **Order Tracking:** Customers can view live order status and courier tracking using the order link shared on WhatsApp or via **My Orders**. Full delivery address and GST invoice downloads require signing in to your account or verifying your order.
 - **GST Invoices & Credit Notes:** Eligible B2C GST Tax Invoices are generated for paid orders, and GST Credit Notes are issued for applicable full or partial refunds.
 

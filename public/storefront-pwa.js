@@ -7,9 +7,19 @@
   var SEEN_AT_KEY = 'neydhal_customer_notif_seen_at_v1';
   var CLEARED_AT_KEY = 'neydhal_customer_notif_cleared_at_v1';
   var SOUND_KEY = 'neydhal_customer_notif_sound_v1';
+  var ORDER_SEEN_PREFIX = 'neydhal_order_notif_seen_at_v1:';
+  var ORDER_CLEARED_PREFIX = 'neydhal_order_notif_cleared_at_v1:';
 
   var state = {
     notifications: [],
+    orderNotifications: [],
+    authCustomerId: '',
+    isSignedIn: false,
+    orderSeenAtMs: 0,
+    orderClearedAtMs: 0,
+    orderLastFetchAt: 0,
+    orderFetchSeq: 0,
+    orderLoading: false,
     filter: 'all',
     drawerOpen: false,
     soundEnabled: true,
@@ -214,26 +224,122 @@
     return hasFresh;
   }
 
-  function getVisibleNotifications() {
-    if (!state.notifications.length) return [];
-    if (!state.clearedAtMs || state.clearedAtMs <= 0) return state.notifications;
-    return state.notifications.filter(function (item) {
+  function getVisibleOrderNotifications() {
+    if (!state.isSignedIn || !state.orderNotifications.length) return [];
+    if (!state.orderClearedAtMs || state.orderClearedAtMs <= 0) return state.orderNotifications;
+    return state.orderNotifications.filter(function (item) {
       var ts = new Date(item.createdAt).getTime();
-      return !Number.isFinite(ts) || ts > state.clearedAtMs;
+      return !Number.isFinite(ts) || ts > state.orderClearedAtMs;
     });
   }
 
-  function getUnreadCount() {
-    var visible = getVisibleNotifications();
+  function getVisibleNotifications() {
+    var pub = state.notifications;
+    if (state.clearedAtMs && state.clearedAtMs > 0 && pub.length) {
+      pub = pub.filter(function (item) {
+        var ts = new Date(item.createdAt).getTime();
+        return !Number.isFinite(ts) || ts > state.clearedAtMs;
+      });
+    }
+    var ord = getVisibleOrderNotifications();
+    if (!ord.length) return pub;
+    return ord.concat(pub).sort(function (a, b) {
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }
+
+  function getUnreadOrderCount() {
+    var visible = getVisibleOrderNotifications();
     if (!visible.length) return 0;
     var count = 0;
     for (var i = 0; i < visible.length; i += 1) {
       var ts = new Date(visible[i].createdAt).getTime();
-      if (Number.isFinite(ts) && ts > state.seenAtMs) {
+      if (Number.isFinite(ts) && ts > state.orderSeenAtMs) {
         count += 1;
       }
     }
     return count;
+  }
+
+  function getUnreadCount() {
+    var pub = state.notifications;
+    if (state.clearedAtMs && state.clearedAtMs > 0 && pub.length) {
+      pub = pub.filter(function (item) {
+        var ts = new Date(item.createdAt).getTime();
+        return !Number.isFinite(ts) || ts > state.clearedAtMs;
+      });
+    }
+    var count = 0;
+    for (var i = 0; i < pub.length; i += 1) {
+      var ts = new Date(pub[i].createdAt).getTime();
+      if (Number.isFinite(ts) && ts > state.seenAtMs) {
+        count += 1;
+      }
+    }
+    return count + getUnreadOrderCount();
+  }
+
+  function loadOrderPrefsForCustomer(customerId) {
+    var id = String(customerId || '').trim();
+    if (!id) {
+      state.orderSeenAtMs = 0;
+      state.orderClearedAtMs = 0;
+      return;
+    }
+    var rawSeen = Number(safeGetStorage(ORDER_SEEN_PREFIX + id) || 0);
+    state.orderSeenAtMs = Number.isFinite(rawSeen) && rawSeen > 0 ? rawSeen : 0;
+    var rawCleared = Number(safeGetStorage(ORDER_CLEARED_PREFIX + id) || 0);
+    state.orderClearedAtMs = Number.isFinite(rawCleared) && rawCleared > 0 ? rawCleared : 0;
+  }
+
+  function clearPrivateOrderState() {
+    state.orderFetchSeq += 1;
+    state.isSignedIn = false;
+    state.authCustomerId = '';
+    state.orderNotifications = [];
+    state.orderSeenAtMs = 0;
+    state.orderClearedAtMs = 0;
+    state.orderLastFetchAt = 0;
+    state.orderLoading = false;
+    if (state.filter === 'order') {
+      state.filter = 'all';
+    }
+  }
+
+  function normalizeOrderNotificationList(list) {
+    if (!Array.isArray(list)) return [];
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var rec = list[i];
+      if (!rec || typeof rec !== 'object') continue;
+      var id = String(rec.id || '').trim();
+      var title = String(rec.title || '').trim();
+      var message = String(rec.message || '').trim();
+      if (!id || !title || !message || seen[id]) continue;
+      seen[id] = true;
+      var rawTarget = String(rec.targetUrl || '/my-orders.html').trim();
+      var safeTarget =
+        rawTarget.indexOf('/my-orders') === 0 && rawTarget.indexOf('//') !== 0
+          ? rawTarget
+          : '/my-orders.html';
+      out.push({
+        id: id,
+        category: 'order',
+        stage: String(rec.stage || 'Order Update').trim(),
+        orderId: rec.orderId ? String(rec.orderId) : '',
+        orderNumber: rec.orderNumber ? String(rec.orderNumber) : '',
+        title: title,
+        message: message,
+        productImage: sanitizeCustomerImage(rec.productImage) || null,
+        targetUrl: safeTarget,
+        createdAt: String(rec.createdAt || new Date().toISOString()),
+      });
+    }
+    out.sort(function (a, b) {
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+    return out.slice(0, 40);
   }
 
   function markAllRead() {
@@ -244,6 +350,16 @@
     }
     state.seenAtMs = newestMs;
     safeSetStorage(SEEN_AT_KEY, String(newestMs));
+
+    if (state.isSignedIn && state.authCustomerId) {
+      var ordNewest = Date.now();
+      for (var j = 0; j < state.orderNotifications.length; j += 1) {
+        var ots = new Date(state.orderNotifications[j].createdAt).getTime();
+        if (Number.isFinite(ots) && ots > ordNewest) ordNewest = ots;
+      }
+      state.orderSeenAtMs = ordNewest;
+      safeSetStorage(ORDER_SEEN_PREFIX + state.authCustomerId, String(ordNewest));
+    }
     renderAll();
   }
 
@@ -257,6 +373,18 @@
     state.seenAtMs = Math.max(state.seenAtMs || 0, newestMs);
     safeSetStorage(CLEARED_AT_KEY, String(newestMs));
     safeSetStorage(SEEN_AT_KEY, String(state.seenAtMs));
+
+    if (state.isSignedIn && state.authCustomerId) {
+      var ordNewest = Date.now();
+      for (var j = 0; j < state.orderNotifications.length; j += 1) {
+        var ots = new Date(state.orderNotifications[j].createdAt).getTime();
+        if (Number.isFinite(ots) && ots > ordNewest) ordNewest = ots;
+      }
+      state.orderClearedAtMs = ordNewest;
+      state.orderSeenAtMs = Math.max(state.orderSeenAtMs || 0, ordNewest);
+      safeSetStorage(ORDER_CLEARED_PREFIX + state.authCustomerId, String(ordNewest));
+      safeSetStorage(ORDER_SEEN_PREFIX + state.authCustomerId, String(state.orderSeenAtMs));
+    }
     renderAll();
     showTransientFeedback('Notifications cleared.');
   }
@@ -277,6 +405,7 @@
   }
 
   function getCategoryLabel(cat) {
+    if (cat === 'order') return 'Order Update';
     if (cat === 'new_stock') return 'New Stock';
     if (cat === 'restock') return 'Restock Alert';
     if (cat === 'out_of_stock') return 'Out of Stock';
@@ -733,6 +862,9 @@
     }
     document.body.style.overflow = 'hidden';
     fetchLatestNotifications(true, false);
+    if (state.isSignedIn) {
+      fetchOrderNotifications(true, false);
+    }
     renderDrawerContent();
   }
 
@@ -761,6 +893,69 @@
       }
     } catch {
       // keep cached notifications offline
+    }
+  }
+
+  async function fetchOrderNotifications(fresh, announceIfNew) {
+    if (!state.isSignedIn || !state.authCustomerId) {
+      return;
+    }
+    var now = Date.now();
+    if (!fresh && now - state.orderLastFetchAt < 10000) return;
+    state.orderLastFetchAt = now;
+    var expectedCustomerId = state.authCustomerId;
+    var seq = (state.orderFetchSeq += 1);
+    state.orderLoading = state.orderNotifications.length === 0;
+    if (state.drawerOpen) renderDrawerContent();
+    try {
+      var res = await fetch('/api/customer/order-notifications', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+      });
+      if (seq !== state.orderFetchSeq || !state.isSignedIn || state.authCustomerId !== expectedCustomerId) {
+        return;
+      }
+      if (res.status === 401) {
+        clearPrivateOrderState();
+        renderAll();
+        return;
+      }
+      if (!res.ok) return;
+      var payload = await res.json();
+      if (!payload || !Array.isArray(payload.notifications)) return;
+      if (payload.customerId && String(payload.customerId) !== expectedCustomerId) {
+        return;
+      }
+      var clean = normalizeOrderNotificationList(payload.notifications);
+      var existingIds = {};
+      for (var i = 0; i < state.orderNotifications.length; i += 1) {
+        existingIds[state.orderNotifications[i].id] = true;
+      }
+      var hasFresh = false;
+      for (var j = 0; j < clean.length; j += 1) {
+        if (!existingIds[clean[j].id]) {
+          var freshTs = new Date(clean[j].createdAt).getTime();
+          if (!state.orderClearedAtMs || !Number.isFinite(freshTs) || freshTs > state.orderClearedAtMs) {
+            hasFresh = true;
+            break;
+          }
+        }
+      }
+      state.orderNotifications = clean;
+      if (hasFresh && announceIfNew) {
+        playNotificationChime();
+        ringHeaderBell();
+      }
+    } catch {
+      // ignore transient network errors; never persist private order data in shared cache
+    } finally {
+      if (seq === state.orderFetchSeq) {
+        state.orderLoading = false;
+        renderAll();
+      }
     }
   }
 
@@ -820,13 +1015,16 @@
   }
 
   function buildFilterTabsHtml() {
-    var tabs = [
-      { id: 'all', label: 'All' },
+    var tabs = [{ id: 'all', label: 'All' }];
+    if (state.isSignedIn) {
+      tabs.push({ id: 'order', label: 'Order Updates', isPrivate: true, unread: getUnreadOrderCount() });
+    }
+    tabs.push(
       { id: 'new_stock', label: 'New Stock' },
       { id: 'restock', label: 'Restocks' },
       { id: 'out_of_stock', label: 'Out of Stock' },
-      { id: 'notice', label: 'Notice Board' },
-    ];
+      { id: 'notice', label: 'Notice Board' }
+    );
     var html =
       '<div class="flex items-center justify-between gap-2 border-b border-[#431067]/12">';
     html += '<div class="flex items-center gap-3.5 sm:gap-4 min-w-0 flex-1 overflow-x-auto no-scrollbar">';
@@ -836,12 +1034,22 @@
       html +=
         '<button type="button" data-nc-filter="' +
         t.id +
-        '" class="py-2.5 text-xs font-semibold tracking-wide border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 ' +
+        '" class="py-2.5 text-xs font-semibold tracking-wide border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ' +
         (active
           ? 'border-[#431067] text-[#431067]'
           : 'border-transparent text-[#6E6079] hover:text-[#431067]') +
         '">' +
+        (t.isPrivate
+          ? '<svg class="w-3 h-3 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z"/></svg>'
+          : '') +
+        '<span>' +
         escapeHtml(t.label) +
+        '</span>' +
+        (t.unread && t.unread > 0
+          ? '<span class="min-w-[16px] h-[16px] px-1 rounded-full bg-[#431067] text-white text-[10px] font-bold leading-[16px] text-center tabular-nums">' +
+            (t.unread > 99 ? '99+' : String(t.unread)) +
+            '</span>'
+          : '') +
         '</button>';
     }
     html += '</div></div>';
@@ -854,37 +1062,61 @@
       return state.filter === 'all' || item.category === state.filter;
     });
     var items = typeof limit === 'number' ? filtered.slice(0, limit) : filtered;
+    var headerHtml = '';
+    if (state.filter === 'order' && state.isSignedIn) {
+      headerHtml =
+        '<div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#F8F3FC] border border-[#431067]/15 text-[11px] text-[#431067]">' +
+        '<span class="inline-flex items-center gap-1.5 font-medium">' +
+        '<svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z"/></svg>' +
+        '<span>Private to your signed-in account</span>' +
+        '</span>' +
+        '<a href="/my-orders.html" class="font-semibold underline underline-offset-2 whitespace-nowrap hover:text-[#2F094B]">My Orders &rarr;</a>' +
+        '</div>';
+    }
+    if (state.filter === 'order' && state.orderLoading && items.length === 0) {
+      return (
+        headerHtml +
+        '<div class="py-10 text-center text-sm text-[#6E6079]">Loading your order updates…</div>'
+      );
+    }
     if (items.length === 0) {
       return (
+        headerHtml +
         '<div class="py-10 text-center text-sm text-[#6E6079]">' +
-        (state.filter === 'all'
-          ? 'No store updates yet. Enable Web Push to get notified as soon as new silk arrivals, restocks, out of stock updates, or notice board updates go live.'
-          : 'No ' + escapeHtml(getCategoryLabel(state.filter).toLowerCase()) + ' updates yet.') +
+        (state.filter === 'order'
+          ? 'No private order updates yet. Updates for your confirmed, packed, dispatched, cancelled, or refunded orders will appear here.'
+          : state.filter === 'all'
+            ? 'No store updates yet. Enable Web Push to get notified as soon as new silk arrivals, restocks, out of stock updates, or notice board updates go live.'
+            : 'No ' + escapeHtml(getCategoryLabel(state.filter).toLowerCase()) + ' updates yet.') +
         '</div>'
       );
     }
 
-    var html = '<div class="divide-y divide-[#431067]/10">';
+    var html = headerHtml + '<div class="divide-y divide-[#431067]/10">';
     for (var i = 0; i < items.length; i += 1) {
       var item = items[i];
+      var isOrder = item.category === 'order';
       var ts = new Date(item.createdAt).getTime();
-      var isUnread = Number.isFinite(ts) && ts > state.seenAtMs;
+      var isUnread = Number.isFinite(ts) && ts > (isOrder ? state.orderSeenAtMs : state.seenAtMs);
       var catColor =
-        item.category === 'new_stock'
+        item.category === 'order'
           ? 'text-[#431067]'
-          : item.category === 'restock'
-            ? 'text-emerald-700'
-            : item.category === 'out_of_stock'
-              ? 'text-rose-700'
-              : 'text-[#9A6B11]';
+          : item.category === 'new_stock'
+            ? 'text-[#431067]'
+            : item.category === 'restock'
+              ? 'text-emerald-700'
+              : item.category === 'out_of_stock'
+                ? 'text-rose-700'
+                : 'text-[#9A6B11]';
 
       html +=
         '<a href="' +
         escapeHtml(item.targetUrl) +
         '" data-nc-notif-link="' +
         escapeHtml(item.id) +
-        '" class="flex items-start gap-3 py-3.5 px-1 hover:bg-[#FAF7FC] transition group ' +
+        '" class="flex items-start gap-3 py-3.5 px-1.5 hover:bg-[#FAF7FC] transition group ' +
         (isUnread ? 'bg-[#F8F3FC]' : '') +
+        (isOrder ? ' border-l-2 border-[#431067]' : '') +
         '">';
 
       if (item.productImage) {
@@ -894,6 +1126,11 @@
           '" alt="' +
           escapeHtml(item.title) +
           '" loading="lazy" class="w-12 h-14 rounded-md object-cover border border-[#431067]/12 shrink-0 bg-[#F3EAF9]" />';
+      } else if (isOrder) {
+        html +=
+          '<div class="w-12 h-14 rounded-md border border-[#431067]/20 bg-[#F3EAF9] text-[#431067] flex items-center justify-center shrink-0">' +
+          '<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m20.25 7.5-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z"/></svg>' +
+          '</div>';
       } else {
         html +=
           '<div class="w-12 h-14 rounded-md border border-[#431067]/12 bg-[#F3EAF9] text-[#431067] flex items-center justify-center shrink-0">' +
@@ -905,8 +1142,13 @@
         '<div class="min-w-0 flex-1">' +
         '<p class="text-[11px] font-semibold uppercase tracking-[0.12em] ' +
         catColor +
-        '">' +
-        escapeHtml(getCategoryLabel(item.category)) +
+        ' flex items-center flex-wrap gap-x-1">' +
+        (isOrder
+          ? '<svg class="w-3 h-3 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z"/></svg>'
+          : '') +
+        '<span>' +
+        escapeHtml(isOrder ? 'Order Update · Private' : getCategoryLabel(item.category)) +
+        '</span>' +
         ' <span class="text-[#8E7F9B]">·</span> <span class="text-[#6E6079] font-medium">' +
         escapeHtml(formatRelativeTime(item.createdAt)) +
         '</span>' +
@@ -1037,7 +1279,7 @@
         '<div class="flex items-center justify-between gap-3">' +
         '<div>' +
         '<p class="text-[10px] font-semibold uppercase tracking-[0.18em] text-[#9A6B11]">Neydhal Updates</p>' +
-        '<h2 class="text-lg font-bold text-[#1B1323]">Stock &amp; Notice Alerts</h2>' +
+        '<h2 class="text-lg font-bold text-[#1B1323]">Orders, Stock &amp; Notices</h2>' +
         '</div>' +
         '<button type="button" data-nc-action="close-drawer" class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-[#431067] hover:bg-[#431067]/8 cursor-pointer" aria-label="Close Updates Drawer">' +
         '<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12"/></svg>' +
@@ -1164,6 +1406,28 @@
 
     await refreshPushStatus();
 
+    if (!state.authCustomerId) {
+      fetch('/api/customer/auth/status', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+        .then(function (res) {
+          return res && res.ok ? res.json() : null;
+        })
+        .then(function (data) {
+          if (state.authCustomerId) return;
+          if (data && data.authenticated && data.customer && data.customer.id) {
+            var cid = String(data.customer.id);
+            state.isSignedIn = true;
+            state.authCustomerId = cid;
+            loadOrderPrefsForCustomer(cid);
+            renderAll();
+            fetchOrderNotifications(true, false);
+          }
+        })
+        .catch(function () {});
+    }
+
     if (window.__ncStoreBootstrap && Array.isArray(window.__ncStoreBootstrap.customerNotifications)) {
       mergeNotifications(window.__ncStoreBootstrap.customerNotifications, false);
     } else {
@@ -1263,10 +1527,41 @@
       showTransientFeedback('Neydhal Clothing installed to your device.');
     });
 
+    window.addEventListener('nc:customer-auth-updated', function (ev) {
+      var detail = ev && ev.detail;
+      var authed = Boolean(detail && detail.authenticated && detail.customer && detail.customer.id);
+      if (!authed) {
+        clearPrivateOrderState();
+        renderAll();
+        return;
+      }
+      var nextCustomerId = String(detail.customer.id);
+      if (state.authCustomerId !== nextCustomerId) {
+        state.orderFetchSeq += 1;
+        state.orderNotifications = [];
+        state.orderLastFetchAt = 0;
+        if (state.filter === 'order') {
+          state.filter = 'all';
+        }
+      }
+      state.isSignedIn = true;
+      state.authCustomerId = nextCustomerId;
+      loadOrderPrefsForCustomer(nextCustomerId);
+      renderAll();
+      fetchOrderNotifications(true, false);
+    });
+
+    window.addEventListener('nc:order-push-received', function () {
+      if (state.isSignedIn) {
+        fetchOrderNotifications(true, true);
+      }
+    });
+
     window.addEventListener('online', function () {
       state.offline = false;
       renderOfflineBanner();
       fetchLatestNotifications(false, false);
+      if (state.isSignedIn) fetchOrderNotifications(false, false);
     });
 
     window.addEventListener('offline', function () {
@@ -1283,6 +1578,7 @@
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') {
         fetchLatestNotifications(false, true);
+        if (state.isSignedIn) fetchOrderNotifications(false, true);
       }
     });
 

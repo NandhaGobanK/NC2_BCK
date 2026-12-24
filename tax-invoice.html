@@ -103,12 +103,32 @@
         text-align: right;
         overflow-wrap: anywhere;
       }
+      .brand-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 11px;
+      }
+      .brand-logo {
+        width: 52px;
+        height: 52px;
+        border-radius: 50%;
+        object-fit: contain;
+        background: #fff;
+        border: 1.5px solid #e3c17d;
+        padding: 3px;
+        flex-shrink: 0;
+      }
+      .brand-info {
+        min-width: 0;
+        flex: 1;
+      }
       .brand {
         font-family: 'Playfair Display', Georgia, serif;
         font-size: 22px;
         font-weight: 700;
         color: #431067;
         letter-spacing: 0.02em;
+        line-height: 1.08;
         margin: 0 0 4px;
       }
       .doc-badge {
@@ -1070,7 +1090,12 @@
 
           const headerSellerHtml =
             '<div class="header-seller">' +
-            '<div style="font-size:9.5px;text-transform:uppercase;letter-spacing:0.08em;color:#78716c;font-weight:700;margin-bottom:2px;">Sold By</div>' +
+            '<div style="font-size:9.5px;text-transform:uppercase;letter-spacing:0.08em;color:#78716c;font-weight:700;margin-bottom:5px;">Sold By</div>' +
+            '<div class="brand-row">' +
+            '<img class="brand-logo" src="/assets/aistudio/Polished_Gold_Celtic_Knot_Emblem__1__f63ff82e.png" alt="' +
+            escapeHtml(sellerProfile.tradeName || 'Neydhal Clothing') +
+            ' logo" />' +
+            '<div class="brand-info">' +
             '<h1 class="brand">' +
             escapeHtml(sellerProfile.legalName || 'Neydhal Clothing') +
             '</h1>' +
@@ -1096,7 +1121,7 @@
                 (sellerProfile.email ? 'Email: ' + escapeHtml(sellerProfile.email) : '') +
                 '</div>'
               : '') +
-            '</div>';
+            '</div></div></div>';
 
           const partyBoxesHtml =
             '<div class="grid-2">' +

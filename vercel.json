@@ -4,7 +4,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.ts": {
-      "includeFiles": "{supabase/schema.sql,ssr-templates/index.html}"
+      "includeFiles": "{supabase/schema.sql,ssr-templates/index.html,public/assets/aistudio/Polished_Gold_Celtic_Knot_Emblem__1__f63ff82e.png}"
     }
   },
   "redirects": [
@@ -40,6 +40,10 @@
       "destination": "/api/index?__vercel_path=auth/callback"
     },
     {
+      "source": "/account-deletion",
+      "destination": "/account-deletion.html"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index?__vercel_path=$1"
     }
@@ -71,7 +75,7 @@
       ]
     },
     {
-      "source": "/(index\\.html|category\\.html|short\\.html|banner\\.html|offer-zone\\.html|new-arrivals\\.html|best-sellers\\.html|search\\.html|products\\.html|product\\.html|place-order\\.html|wishlist\\.html|my-orders\\.html|my-account\\.html|customer-login\\.html|staff-login\\.html|staff\\.html|admin-login\\.html)?",
+      "source": "/(index\\.html|category\\.html|short\\.html|banner\\.html|offer-zone\\.html|new-arrivals\\.html|best-sellers\\.html|search\\.html|products\\.html|product\\.html|place-order\\.html|wishlist\\.html|my-orders\\.html|my-account\\.html|policies\\.html|account-deletion\\.html|customer-login\\.html|staff-login\\.html|staff\\.html|admin-login\\.html)?",
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" }
       ]

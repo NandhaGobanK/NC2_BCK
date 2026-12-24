@@ -10,12 +10,9 @@ import PDFDocument from 'pdfkit';
 import JSZip from 'jszip';
 import { trackStCourierAwb, type StCourierTrackingResult } from './lib/tracking/stcourier.ts';
 import {
-  hashOtpCode,
   isPartialRefundAmount,
   normalizeWhatsAppPhone,
   sanitizeWhatsAppParam,
-  sendWhatsAppLoginOtp,
-  verifyOtpCode,
   verifyWhatsAppWebhookToken,
 } from './lib/whatsapp.ts';
 
@@ -69,7 +66,6 @@ const OAUTH_STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_PENDING_OAUTH_STATES = 1000;
 const ST_TRACKING_STORE_FILE = path.resolve(DATA_DIR, 'st-tracking-cache.json');
 const MANUAL_INVOICES_STORE_FILE = path.resolve(DATA_DIR, 'manual-invoices.json');
-const WHATSAPP_OTPS_STORE_FILE = path.resolve(DATA_DIR, 'whatsapp-otps.json');
 const ST_TRACKING_CACHE_TTL_MS = 45 * 60 * 1000; // 45 minutes
 const ST_COURIER_FALLBACK_URL = 'https://stcourier.com/track/shipment';
 const ST_AWB_REGEX = /^\d{8,15}$/;
@@ -1323,6 +1319,9 @@ interface CustomerUserRecord {
   bagItems?: CustomerBagItem[];
   termsAcceptedAt?: string;
   sessionVersion: number;
+  deletionRequestedAt?: string;
+  deletionScheduledFor?: string;
+  deletedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -1386,6 +1385,7 @@ let customerAddressColSupported = true;
 let customerBagColSupported = true;
 let customerSessionVersionColSupported = true;
 let customerRecoveryPinColsSupported = true;
+let customerDeletionColsSupported = true;
 let customerSessionsTableSupported = true;
 let customerRebindRpcSupported = true;
 let customerRebind10ParamRpcSupported = true;
@@ -1940,6 +1940,18 @@ function mapSupabaseCustomerRowToRecord(
       ? sanitizeCustomerBagItems(row.bag_items)
       : sanitizeCustomerBagItems(localMatch?.bagItems),
     sessionVersion: Number.isFinite(rawSv) && rawSv >= 1 ? Math.floor(rawSv) : 1,
+    deletionRequestedAt:
+      customerDeletionColsSupported && row.deletion_requested_at
+        ? String(row.deletion_requested_at)
+        : String(localMatch?.deletionRequestedAt || ''),
+    deletionScheduledFor:
+      customerDeletionColsSupported && row.deletion_scheduled_for
+        ? String(row.deletion_scheduled_for)
+        : String(localMatch?.deletionScheduledFor || ''),
+    deletedAt:
+      customerDeletionColsSupported && row.deleted_at
+        ? String(row.deleted_at)
+        : String(localMatch?.deletedAt || ''),
     createdAt: String(row.created_at || new Date().toISOString()),
     updatedAt: String(row.updated_at || new Date().toISOString()),
   };
@@ -1979,6 +1991,9 @@ async function readCustomerAuthStore(options?: { forceRefresh?: boolean }): Prom
         if (customerAddressColSupported) cols.push('saved_addresses');
         if (customerBagColSupported) cols.push('bag_items');
         if (customerSessionVersionColSupported) cols.push('session_version');
+        if (customerDeletionColsSupported) {
+          cols.push('deletion_requested_at', 'deletion_scheduled_for', 'deleted_at');
+        }
         cols.push('created_at', 'updated_at');
         return cols.join(', ') as '*';
       };
@@ -2011,6 +2026,15 @@ async function readCustomerAuthStore(options?: { forceRefresh?: boolean }): Prom
           isMissingColumnNamedError(res.error, 'session_version')
         ) {
           customerSessionVersionColSupported = false;
+          changed = true;
+        }
+        if (
+          customerDeletionColsSupported &&
+          (isMissingColumnNamedError(res.error, 'deletion_requested_at') ||
+            isMissingColumnNamedError(res.error, 'deletion_scheduled_for') ||
+            isMissingColumnNamedError(res.error, 'deleted_at'))
+        ) {
+          customerDeletionColsSupported = false;
           changed = true;
         }
         if (!changed) break;
@@ -2276,6 +2300,8 @@ async function getAuthenticatedCustomer(req: express.Request): Promise<CustomerU
   for (const verified of candidates) {
     const match = store.customers.find((c) => c.id === verified.customerId);
     if (!match) continue;
+    const delState = await getEffectiveCustomerDeletionState(match);
+    if (delState.status === 'pending' || delState.status === 'completed') continue;
     const expectedSv = match.sessionVersion || 1;
     const tokenSv = typeof verified.sv === 'number' ? verified.sv : 1;
     if (tokenSv !== expectedSv) continue;
@@ -2287,6 +2313,338 @@ async function getAuthenticatedCustomer(req: express.Request): Promise<CustomerU
     return match;
   }
   return null;
+}
+
+const ACCOUNT_DELETION_RESTORE_DAYS = 15;
+const CUSTOMER_DELETIONS_FILE = path.resolve(DATA_DIR, 'customer-account-deletions.json');
+
+interface CustomerDeletionLifecycleEntry {
+  status: 'pending' | 'restored' | 'completed';
+  requestedAt?: string;
+  scheduledFor?: string;
+  deletedAt?: string;
+  restoredAt?: string;
+  source?: 'self_service' | 'email_phone' | 'admin';
+}
+
+let customerDeletionMapCache: { expiresAt: number; map: Record<string, CustomerDeletionLifecycleEntry> } | null = null;
+
+function readLocalCustomerDeletionMap(): Record<string, CustomerDeletionLifecycleEntry> {
+  try {
+    if (!fs.existsSync(CUSTOMER_DELETIONS_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(CUSTOMER_DELETIONS_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, CustomerDeletionLifecycleEntry>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalCustomerDeletionMap(map: Record<string, CustomerDeletionLifecycleEntry>): void {
+  try {
+    ensureDataDir();
+    const tmp = `${CUSTOMER_DELETIONS_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf8');
+    fs.renameSync(tmp, CUSTOMER_DELETIONS_FILE);
+  } catch (err) {
+    console.warn('[AccountDeletion] Could not persist local deletion state:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function readCustomerDeletionMap(forceRefresh = false): Promise<Record<string, CustomerDeletionLifecycleEntry>> {
+  const now = Date.now();
+  if (!forceRefresh && customerDeletionMapCache && customerDeletionMapCache.expiresAt > now) {
+    return customerDeletionMapCache.map;
+  }
+  let map = readLocalCustomerDeletionMap();
+  if (supabaseAdmin) {
+    try {
+      const settingsRow = (await fetchStoreSettingsRow(supabaseAdmin)) as Record<string, unknown>;
+      const stateMap =
+        settingsRow.delivery_state_prices && typeof settingsRow.delivery_state_prices === 'object'
+          ? (settingsRow.delivery_state_prices as Record<string, unknown>)
+          : {};
+      const embedded =
+        stateMap.__customerAccountDeletions && typeof stateMap.__customerAccountDeletions === 'object'
+          ? (stateMap.__customerAccountDeletions as Record<string, CustomerDeletionLifecycleEntry>)
+          : null;
+      if (embedded) {
+        map = { ...map, ...embedded };
+      }
+    } catch {
+      // Fall back to local JSON map
+    }
+  }
+  customerDeletionMapCache = { expiresAt: now + 15_000, map };
+  return map;
+}
+
+async function writeCustomerDeletionMap(
+  map: Record<string, CustomerDeletionLifecycleEntry>
+): Promise<void> {
+  writeLocalCustomerDeletionMap(map);
+  customerDeletionMapCache = { expiresAt: Date.now() + 15_000, map };
+  if (supabaseAdmin) {
+    try {
+      const settingsRow = (await fetchStoreSettingsRow(supabaseAdmin)) as Record<string, unknown>;
+      const existingMap =
+        settingsRow.delivery_state_prices && typeof settingsRow.delivery_state_prices === 'object'
+          ? (settingsRow.delivery_state_prices as Record<string, unknown>)
+          : {};
+      const nextMap = {
+        ...existingMap,
+        __customerAccountDeletions: map,
+      };
+      await supabaseAdmin
+        .from('store_settings')
+        .update({ delivery_state_prices: nextMap })
+        .eq('id', 'default');
+    } catch (err) {
+      console.warn('[AccountDeletion] Could not persist deletion state to store_settings:', err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+async function getEffectiveCustomerDeletionState(
+  customer: CustomerUserRecord
+): Promise<CustomerDeletionLifecycleEntry> {
+  if (customer.deletedAt) {
+    return { status: 'completed', deletedAt: customer.deletedAt };
+  }
+  if (customer.deletionRequestedAt) {
+    return {
+      status: 'pending',
+      requestedAt: customer.deletionRequestedAt,
+      scheduledFor: customer.deletionScheduledFor || '',
+    };
+  }
+  const map = await readCustomerDeletionMap();
+  const entry = map[customer.id];
+  if (entry && (entry.status === 'pending' || entry.status === 'completed')) {
+    return entry;
+  }
+  return { status: 'restored' };
+}
+
+function isCookieMutationOriginAllowed(req: express.Request): boolean {
+  // Requests with an explicit Bearer token are not vulnerable to ambient cookie CSRF.
+  if (extractBearerToken(req)) return true;
+  if (req.get('x-requested-with')) return true;
+  const hostHeader = String(req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().toLowerCase();
+  if (!hostHeader) return true;
+  const rawOrigin = String(req.get('origin') || req.get('referer') || '').trim();
+  if (!rawOrigin) return false;
+  try {
+    return new URL(rawOrigin).host.toLowerCase() === hostHeader;
+  } catch {
+    return false;
+  }
+}
+
+async function removeCustomerPushSubscriptions(customer: CustomerUserRecord): Promise<void> {
+  if (!supabaseAdmin) return;
+  try {
+    if (customer.id) {
+      await supabaseAdmin.from('customer_push_subscriptions').delete().eq('customer_id', customer.id);
+    }
+    const wa10 = normalizePhoneDigits(customer.whatsappNumber);
+    if (wa10.length >= 10) {
+      await supabaseAdmin
+        .from('customer_push_subscriptions')
+        .delete()
+        .in('customer_phone', [wa10, `91${wa10}`, `+91${wa10}`]);
+    }
+  } catch {
+    // Non-fatal if push table or columns are absent
+  }
+}
+
+async function permanentlyPurgeCustomerRecord(customer: CustomerUserRecord): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  const tombstonePhone = `del_${crypto.createHash('sha256').update(customer.id).digest('hex').slice(0, 18)}`;
+  const nextSessionVersion = (customer.sessionVersion || 1) + 1;
+
+  const store = await readCustomerAuthStore({ forceRefresh: true });
+  if (supabaseAdmin && store.source === 'supabase') {
+    const updatePayload: Record<string, unknown> = {
+      full_name: 'Deleted Customer',
+      email: '',
+      whatsapp_number: tombstonePhone,
+      upi_number: '',
+      use_both_for_checkout: false,
+      password_hash: '',
+      salt: '',
+      google_sub: '',
+      google_email: '',
+      avatar_url: '',
+      updated_at: nowIso,
+    };
+    if (customerRecoveryPinColsSupported) {
+      updatePayload.recovery_pin_hash = '';
+      updatePayload.recovery_pin_salt = '';
+    }
+    if (customerAddressColSupported) updatePayload.saved_addresses = [];
+    if (customerBagColSupported) updatePayload.bag_items = [];
+    if (customerSessionVersionColSupported) updatePayload.session_version = nextSessionVersion;
+    if (customerDeletionColsSupported) {
+      updatePayload.deleted_at = nowIso;
+    }
+
+    const { error } = await supabaseAdmin
+      .from('customer_users')
+      .update(updatePayload)
+      .eq('id', customer.id);
+    if (error) {
+      console.error(`[AccountDeletion] Failed to purge customer ${customer.id}:`, error.message || error);
+      return false;
+    }
+    invalidateCustomerStoreCache();
+  } else {
+    store.customers = store.customers.map((c) =>
+      c.id === customer.id
+        ? {
+            ...c,
+            fullName: 'Deleted Customer',
+            email: '',
+            whatsappNumber: tombstonePhone,
+            upiNumber: '',
+            useBothForCheckout: false,
+            passwordHash: '',
+            salt: '',
+            recoveryPinHash: '',
+            recoveryPinSalt: '',
+            googleSub: '',
+            googleEmail: '',
+            avatarUrl: '',
+            savedAddresses: [],
+            bagItems: [],
+            sessionVersion: nextSessionVersion,
+            deletedAt: nowIso,
+            updatedAt: nowIso,
+          }
+        : c
+    );
+    writeLocalCustomerAuthStore(store);
+  }
+
+  await revokeCustomerSessionsForIds([customer.id]);
+  await removeCustomerPushSubscriptions(customer);
+
+  const map = await readCustomerDeletionMap(true);
+  map[customer.id] = {
+    status: 'completed',
+    requestedAt: map[customer.id]?.requestedAt || customer.deletionRequestedAt || nowIso,
+    scheduledFor: map[customer.id]?.scheduledFor || customer.deletionScheduledFor || nowIso,
+    deletedAt: nowIso,
+    source: map[customer.id]?.source || 'self_service',
+  };
+  await writeCustomerDeletionMap(map);
+  return true;
+}
+
+async function resolveCustomerDeletionOnLogin(
+  res: express.Response,
+  customer: CustomerUserRecord
+): Promise<{ blocked: boolean; restored: boolean; customer: CustomerUserRecord }> {
+  const delState = await getEffectiveCustomerDeletionState(customer);
+  if (delState.status === 'completed') {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(403).json({
+      error: 'This account has been permanently deleted and cannot be restored.',
+      code: 'ACCOUNT_DELETED',
+    });
+    return { blocked: true, restored: false, customer };
+  }
+
+  if (delState.status === 'pending') {
+    const scheduledMs = delState.scheduledFor ? new Date(delState.scheduledFor).getTime() : 0;
+    if (scheduledMs > 0 && scheduledMs <= Date.now()) {
+      await permanentlyPurgeCustomerRecord(customer).catch(() => {});
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({
+        error: 'The 15-day restore window has expired and this account has been deleted.',
+        code: 'ACCOUNT_DELETED',
+      });
+      return { blocked: true, restored: false, customer };
+    }
+
+    const nowIso = new Date().toISOString();
+    const store = await readCustomerAuthStore({ forceRefresh: true });
+    if (supabaseAdmin && store.source === 'supabase' && customerDeletionColsSupported) {
+      const { error } = await supabaseAdmin
+        .from('customer_users')
+        .update({
+          deletion_requested_at: null,
+          deletion_scheduled_for: null,
+          updated_at: nowIso,
+        })
+        .eq('id', customer.id);
+      if (
+        error &&
+        (isMissingColumnNamedError(error, 'deletion_requested_at') ||
+          isMissingColumnNamedError(error, 'deletion_scheduled_for'))
+      ) {
+        customerDeletionColsSupported = false;
+      } else {
+        invalidateCustomerStoreCache();
+      }
+    } else if (store.source !== 'supabase') {
+      store.customers = store.customers.map((c) =>
+        c.id === customer.id
+          ? { ...c, deletionRequestedAt: '', deletionScheduledFor: '', updatedAt: nowIso }
+          : c
+      );
+      writeLocalCustomerAuthStore(store);
+    }
+
+    const map = await readCustomerDeletionMap(true);
+    map[customer.id] = {
+      status: 'restored',
+      requestedAt: delState.requestedAt || '',
+      restoredAt: nowIso,
+      source: map[customer.id]?.source || 'self_service',
+    };
+    await writeCustomerDeletionMap(map);
+
+    return {
+      blocked: false,
+      restored: true,
+      customer: {
+        ...customer,
+        deletionRequestedAt: '',
+        deletionScheduledFor: '',
+        updatedAt: nowIso,
+      },
+    };
+  }
+
+  return { blocked: false, restored: false, customer };
+}
+
+async function purgeExpiredPendingDeletions(): Promise<{ purgedCount: number }> {
+  const nowMs = Date.now();
+  const store = await readCustomerAuthStore({ forceRefresh: true });
+  const map = await readCustomerDeletionMap(true);
+  let purgedCount = 0;
+
+  for (const customer of store.customers) {
+    if (customer.deletedAt) continue;
+    const entry = map[customer.id];
+    // Explicitly skip restored or already-completed accounts even if a column sync lagged
+    if (entry?.status === 'restored' || entry?.status === 'completed') continue;
+    const isPending = Boolean(customer.deletionRequestedAt) || entry?.status === 'pending';
+    if (!isPending) continue;
+
+    const scheduledIso = customer.deletionScheduledFor || entry?.scheduledFor || '';
+    const scheduledMs = scheduledIso ? new Date(scheduledIso).getTime() : 0;
+    if (!scheduledMs || scheduledMs > nowMs) continue;
+
+    const ok = await permanentlyPurgeCustomerRecord(customer);
+    if (ok) purgedCount += 1;
+  }
+
+  return { purgedCount };
 }
 
 interface PendingGoogleCustomerProfile {
@@ -5842,7 +6200,10 @@ function renderTaxInvoiceHtml(
     .btn-primary { background: ${accentColor}; border-color: ${accentColor}; color: #fff; }
     .sheet { width: clamp(210mm, 84%, 92%); max-width: 94%; min-height: 297mm; margin: 14px auto 28px; background: #fff; border: 1px solid #e7e5e4; padding: 13mm; box-shadow: 0 8px 28px rgba(28, 25, 23, 0.08); }
     .header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid ${accentColor}; padding-bottom: 12px; margin-bottom: 12px; }
-    .brand { font-size: 19px; font-weight: 700; color: ${accentColor}; letter-spacing: 0.01em; margin: 0 0 4px; }
+    .brand-row { display: flex; align-items: flex-start; gap: 11px; }
+    .brand-logo { width: 52px; height: 52px; border-radius: 50%; object-fit: contain; background: #fff; border: 1.5px solid #e3c17d; padding: 3px; flex-shrink: 0; }
+    .brand-info { min-width: 0; flex: 1; }
+    .brand { font-size: 19px; font-weight: 700; color: ${accentColor}; letter-spacing: 0.01em; line-height: 1.08; margin: 0 0 4px; }
     .doc-badge { display: inline-block; font-size: 10.5px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: ${accentColor}; background: ${accentSoft}; padding: 4px 10px; border-radius: 6px; margin-bottom: 6px; border: 1px solid ${isCreditNote ? '#fecdd3' : '#e9d5ff'}; }
     .notice-banner { margin-bottom: 12px; padding: 8px 12px; border-radius: 8px; border: 1px solid ${isCreditNote ? '#fecdd3' : '#fde68a'}; background: ${isCreditNote ? '#fff1f2' : '#fffbeb'}; color: ${isCreditNote ? '#9f1239' : '#92400e'}; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
@@ -5883,16 +6244,21 @@ function renderTaxInvoiceHtml(
   </div>
   <div class="sheet">
     <div class="header">
-      <div style="max-width:56%;">
-        <div style="font-size:9.5px;text-transform:uppercase;letter-spacing:0.08em;color:#78716c;font-weight:700;margin-bottom:2px;">Sold By</div>
-        <h1 class="brand">${escapeInvoiceHtml(sellerProfile.legalName || 'Neydhal Clothing')}</h1>
-        <div>${escapeInvoiceHtml(sellerProfile.address || 'Tamil Nadu, India')}</div>
-        ${sellerProfile.shipFromAddress ? `<div class="sub"><strong>Ship From:</strong> ${escapeInvoiceHtml(sellerProfile.shipFromAddress)}</div>` : ''}
-        <div>
-          State: <strong>${escapeInvoiceHtml(sellerState)}</strong> · State Code: <strong class="mono">${escapeInvoiceHtml(sellerStateCode)}</strong>
-          ${sellerProfile.gstin ? ` · GSTIN: <strong class="mono">${escapeInvoiceHtml(sellerProfile.gstin)}</strong>` : ''}
+      <div style="max-width:58%;">
+        <div style="font-size:9.5px;text-transform:uppercase;letter-spacing:0.08em;color:#78716c;font-weight:700;margin-bottom:5px;">Sold By</div>
+        <div class="brand-row">
+          <img class="brand-logo" src="/assets/aistudio/Polished_Gold_Celtic_Knot_Emblem__1__f63ff82e.png" alt="${escapeInvoiceHtml(sellerProfile.tradeName || 'Neydhal Clothing')} logo" />
+          <div class="brand-info">
+            <h1 class="brand">${escapeInvoiceHtml(sellerProfile.legalName || 'Neydhal Clothing')}</h1>
+            <div>${escapeInvoiceHtml(sellerProfile.address || 'Tamil Nadu, India')}</div>
+            ${sellerProfile.shipFromAddress ? `<div class="sub"><strong>Ship From:</strong> ${escapeInvoiceHtml(sellerProfile.shipFromAddress)}</div>` : ''}
+            <div>
+              State: <strong>${escapeInvoiceHtml(sellerState)}</strong> · State Code: <strong class="mono">${escapeInvoiceHtml(sellerStateCode)}</strong>
+              ${sellerProfile.gstin ? ` · GSTIN: <strong class="mono">${escapeInvoiceHtml(sellerProfile.gstin)}</strong>` : ''}
+            </div>
+            ${sellerProfile.phone || sellerProfile.email ? `<div class="sub">${sellerProfile.phone ? `Tel: <span class="mono">${escapeInvoiceHtml(sellerProfile.phone)}</span>` : ''}${sellerProfile.phone && sellerProfile.email ? ' · ' : ''}${sellerProfile.email ? `Email: ${escapeInvoiceHtml(sellerProfile.email)}` : ''}</div>` : ''}
+          </div>
         </div>
-        ${sellerProfile.phone || sellerProfile.email ? `<div class="sub">${sellerProfile.phone ? `Tel: <span class="mono">${escapeInvoiceHtml(sellerProfile.phone)}</span>` : ''}${sellerProfile.phone && sellerProfile.email ? ' · ' : ''}${sellerProfile.email ? `Email: ${escapeInvoiceHtml(sellerProfile.email)}` : ''}</div>` : ''}
       </div>
       <div style="text-align:right;min-width:40%;">
         <div class="doc-badge">${escapeInvoiceHtml(docBadgeLabel)}</div>
@@ -6891,12 +7257,38 @@ function resolveFirstExistingPath(candidates: string[]): string | null {
   return null;
 }
 
+const STORE_LOGO_FILENAME = 'Polished_Gold_Celtic_Knot_Emblem__1__f63ff82e.png';
+let cachedStoreLogoBuffer: Buffer | null | undefined = undefined;
+
+function getStoreLogoBufferForPdf(): Buffer | null {
+  if (cachedStoreLogoBuffer !== undefined) return cachedStoreLogoBuffer;
+  const candidates = [
+    path.resolve(__dirname, 'public', 'assets', 'aistudio', STORE_LOGO_FILENAME),
+    path.resolve(__dirname, 'dist', 'assets', 'aistudio', STORE_LOGO_FILENAME),
+    path.resolve(process.cwd(), 'public', 'assets', 'aistudio', STORE_LOGO_FILENAME),
+    path.resolve(process.cwd(), 'dist', 'assets', 'aistudio', STORE_LOGO_FILENAME),
+  ];
+  const logoPath = resolveFirstExistingPath(candidates);
+  if (!logoPath) {
+    cachedStoreLogoBuffer = null;
+    return null;
+  }
+  try {
+    cachedStoreLogoBuffer = fs.readFileSync(logoPath);
+    return cachedStoreLogoBuffer;
+  } catch {
+    cachedStoreLogoBuffer = null;
+    return null;
+  }
+}
+
 async function renderTaxInvoicePdfBuffer(
   order: InvoicePdfOrderInput,
   sellerProfile: SellerTaxProfile,
   docType: 'tax_invoice' | 'credit_note' = 'tax_invoice'
 ): Promise<Buffer> {
   const sigImgBuffer = await fetchSafeSignatureBufferForPdf(sellerProfile.signatureImageUrl);
+  const storeLogoBuffer = getStoreLogoBufferForPdf();
   return new Promise((resolve, reject) => {
     try {
       const isCreditNote = docType === 'credit_note' && Boolean(order.creditNote);
@@ -7048,17 +7440,42 @@ async function renderTaxInvoicePdfBuffer(
         .filter(Boolean)
         .join('  |  ');
 
-      doc.font(fontBold).fontSize(7.2).fillColor(SUBTLE).text('SOLD BY', pageLeft, y, { width: 300 });
-      doc.font(fontBold).fontSize(16.5).fillColor(PLUM).text(legalName, pageLeft, doc.y + 1, { width: 300 });
-      doc.font(fontRegular).fontSize(8.2).fillColor(MUTED).text(sellerAddr, pageLeft, doc.y + 2, { width: 300 });
+      doc.font(fontBold).fontSize(7.2).fillColor(SUBTLE).text('SOLD BY', pageLeft, y, { width: 308 });
+      const brandRowY = doc.y + 3;
+      let sellerTextX = pageLeft;
+      let sellerTextW = 308;
+      let logoBottom = brandRowY;
+      if (storeLogoBuffer) {
+        const logoSize = 48;
+        const logoCx = pageLeft + logoSize / 2;
+        const logoCy = brandRowY + logoSize / 2;
+        doc.save();
+        doc.circle(logoCx, logoCy, logoSize / 2).fillColor('#FFFFFF').fill();
+        doc.circle(logoCx, logoCy, logoSize / 2).lineWidth(1.2).strokeColor('#E3C17D').stroke();
+        doc.restore();
+        doc.save();
+        doc.circle(logoCx, logoCy, logoSize / 2 - 2).clip();
+        doc.image(storeLogoBuffer, pageLeft + 3, brandRowY + 3, {
+          fit: [logoSize - 6, logoSize - 6],
+          align: 'center',
+          valign: 'center',
+        });
+        doc.restore();
+        sellerTextX = pageLeft + logoSize + 10;
+        sellerTextW = 254;
+        logoBottom = brandRowY + logoSize;
+      }
+
+      doc.font(fontBold).fontSize(16.0).fillColor(PLUM).text(legalName, sellerTextX, brandRowY - 2, { width: sellerTextW });
+      doc.font(fontRegular).fontSize(8.1).fillColor(MUTED).text(sellerAddr, sellerTextX, doc.y + 2, { width: sellerTextW });
       if (sellerProfile.shipFromAddress) {
-        doc.font(fontRegular).fontSize(7.6).fillColor(MUTED).text(`Ship From: ${sellerProfile.shipFromAddress}`, pageLeft, doc.y + 1.5, { width: 305 });
+        doc.font(fontRegular).fontSize(7.5).fillColor(MUTED).text(`Ship From: ${sellerProfile.shipFromAddress}`, sellerTextX, doc.y + 1.5, { width: sellerTextW });
       }
-      doc.font(fontRegular).fontSize(8.2).fillColor(INK).text(sellerStateLine, pageLeft, doc.y + 2, { width: 312 });
+      doc.font(fontRegular).fontSize(8.0).fillColor(INK).text(sellerStateLine, sellerTextX, doc.y + 2, { width: sellerTextW + 6 });
       if (sellerContactLine) {
-        doc.font(fontRegular).fontSize(7.8).fillColor(MUTED).text(sellerContactLine, pageLeft, doc.y + 1.5, { width: 310 });
+        doc.font(fontRegular).fontSize(7.6).fillColor(MUTED).text(sellerContactLine, sellerTextX, doc.y + 1.5, { width: sellerTextW + 6 });
       }
-      const headerLeftBottom = doc.y;
+      const headerLeftBottom = Math.max(doc.y, logoBottom);
 
       const rightColW = 205;
       const rightColX = pageLeft + pageWidth - rightColW;
@@ -7732,30 +8149,55 @@ async function renderGstReportPdfBuffer(params: {
       doc.roundedRect(pageLeft, y, pageWidth, 62, 6).fillColor(PLUM).fill();
       doc.restore();
 
+      const gstStoreLogoBuffer = getStoreLogoBufferForPdf();
+      let gstHeaderTextX = pageLeft + 14;
+      let gstHeaderTextW = pageWidth * 0.56;
+      if (gstStoreLogoBuffer) {
+        const gLogoSize = 44;
+        const gLogoX = pageLeft + 12;
+        const gLogoY = y + 9;
+        const gLogoCx = gLogoX + gLogoSize / 2;
+        const gLogoCy = gLogoY + gLogoSize / 2;
+        doc.save();
+        doc.circle(gLogoCx, gLogoCy, gLogoSize / 2).fillColor('#FFFFFF').fill();
+        doc.circle(gLogoCx, gLogoCy, gLogoSize / 2).lineWidth(1.2).strokeColor('#E3C17D').stroke();
+        doc.restore();
+        doc.save();
+        doc.circle(gLogoCx, gLogoCy, gLogoSize / 2 - 2).clip();
+        doc.image(gstStoreLogoBuffer, gLogoX + 2.5, gLogoY + 2.5, {
+          fit: [gLogoSize - 5, gLogoSize - 5],
+          align: 'center',
+          valign: 'center',
+        });
+        doc.restore();
+        gstHeaderTextX = pageLeft + 66;
+        gstHeaderTextW = pageWidth * 0.56 - 52;
+      }
+
       doc
         .font(fontBold)
         .fontSize(7.2)
         .fillColor('#E3C17D')
         .text(
           isSummary ? 'GST SALES FILING · CUMULATIVE SUMMARY (GSTR-1 / GSTR-3B)' : 'GST SALES FILING · INVOICE-WISE SALES REGISTER',
-          pageLeft + 14,
+          gstHeaderTextX,
           y + 9,
-          { width: pageWidth * 0.56 }
+          { width: gstHeaderTextW }
         );
       doc
         .font(fontBold)
         .fontSize(14.5)
         .fillColor('#FFFFFF')
-        .text(legalName, pageLeft + 14, y + 20, { width: pageWidth * 0.56 });
+        .text(legalName, gstHeaderTextX, y + 20, { width: gstHeaderTextW });
       doc
         .font(fontRegular)
         .fontSize(7.6)
         .fillColor('#F3EAF9')
         .text(
           `GSTIN: ${seller.gstin || 'Not Configured'}${sellerPan ? `  |  PAN: ${sellerPan}` : ''}  |  Origin: ${sellerState} (${sellerStateCode})`,
-          pageLeft + 14,
+          gstHeaderTextX,
           y + 40,
-          { width: pageWidth * 0.58 }
+          { width: gstHeaderTextW + 14 }
         );
 
       const metaColX = pageLeft + pageWidth * 0.58;
@@ -11122,7 +11564,7 @@ interface StorePolicies {
 }
 
 const DEFAULT_STORE_POLICIES: StorePolicies = {
-  lastUpdated: '2026-12-20',
+  lastUpdated: '2026-12-23',
   termsAndConditions: `## 1. Welcome to Neydhal Clothing
 These Terms and Conditions govern your use of https://www.neydhalclothing.in and our installable web app (PWA). By accessing or using our website or placing an order, you agree to be bound by these terms. If you do not agree with any part of these terms, please do not use our website.
 
@@ -11135,7 +11577,7 @@ These Terms and Conditions govern your use of https://www.neydhalclothing.in and
 - Use the website and app only for lawful purposes and in accordance with these Terms.
 - Provide accurate, current contact and delivery information when registering or placing an order.
 - Do not misuse, disrupt, or attempt to gain unauthorized access to our website, APIs, customer data, or servers.
-- Do not send automated, scraped, or excessive requests. To protect service availability, repeated actions (such as OTP requests, sign-in attempts, or order-tracking lookups) may be temporarily rate-limited.
+- Do not send automated, scraped, or excessive requests. To protect service availability, repeated actions (such as sign-in attempts or order-tracking lookups) may be temporarily rate-limited.
 
 ## 4. Retail (B2C) Orders, B2B Inquiries & Payments
 - Online checkout on https://www.neydhalclothing.in is solely for B2C retail orders.
@@ -11144,7 +11586,7 @@ These Terms and Conditions govern your use of https://www.neydhalclothing.in and
 - Subtle weave irregularities, slubs, or slight zari variations are hallmarks of authentic craftsmanship. Minor color variations (5-10%) may occur due to lighting, photography, or screen calibration.
 
 ## 5. Order Updates, Tracking & GST Billing
-- By providing your WhatsApp mobile number during sign-in or checkout, you consent to receive transactional messages such as login OTPs and order updates (Confirmed and Paid, Dispatched, Cancelled, Refund Initiated, and Partial Refund Initiated).
+- By providing your WhatsApp mobile number during sign-in or checkout, you consent to receive transactional order updates (Confirmed and Paid, Dispatched, Cancelled, Refund Initiated, and Partial Refund Initiated).
 - Customers can view live order status and courier tracking using the order link shared on WhatsApp or via My Orders. Full delivery address and GST invoice downloads require signing in to your account.
 - Eligible B2C GST Tax Invoices are generated for paid orders, and GST Credit Notes are issued for applicable full or partial refunds.
 
@@ -11215,16 +11657,16 @@ We may update these Terms and Conditions at any time by publishing the revised v
 Neydhal Clothing ("we," "our," or "us") respects your privacy and is committed to protecting your personal information. This Privacy Policy explains how we collect, use, store, and share information when you visit or place orders through https://www.neydhalclothing.in and our installable web app (PWA).
 
 ## 2. Information We Collect
-- Account & Contact Information: Full name, email address, mobile/WhatsApp number, sign-in details (such as Google Sign-In basic profile or WhatsApp OTP authentication), delivery and shipping addresses, and support inquiry details.
+- Account & Contact Information: Full name, email address, mobile/WhatsApp number, Google Sign-In basic profile details, delivery and shipping addresses, and support inquiry details.
 - Order, Payment & Invoice Information: Purchased items, order status, GST tax invoices, shipment tracking, cancellations, refunds, and credit notes. Online payments are processed by Razorpay; we do not store your full card number, CVV, or UPI PIN.
-- Device, Usage & Security Logs: IP address, browser/device type, access logs, and diagnostic data used to keep the store reliable and rate-limit repeated OTP, sign-in, and tracking requests.
+- Device, Usage & Security Logs: IP address, browser/device type, access logs, and diagnostic data used to keep the store reliable and rate-limit repeated sign-in and tracking requests.
 - Cookies & Local Storage: Essential cookies and local storage used to keep you signed in securely and remember your shopping bag, wishlist, and checkout preferences.
 
 ## 3. How We Use Information
-- Create, authenticate, and manage customer accounts.
+- Create, authenticate, and manage customer accounts via Google Sign-In (OAuth 2.0).
 - Display products, wishlist items, and shopping bag features.
 - Process orders, online payments, GST tax invoices, dispatches, cancellations, refunds, and credit notes.
-- Send transactional WhatsApp notifications (login OTPs and order updates for Confirmed and Paid, Dispatched, Cancelled, Refund Initiated, and Partial Refund Initiated).
+- Send transactional WhatsApp notifications (order updates for Confirmed and Paid, Dispatched, Cancelled, Refund Initiated, and Partial Refund Initiated).
 - Respond to customer inquiries, return requests, and support messages.
 - Detect fraud, unauthorized activity, and automated abuse, and comply with tax (GST), accounting, and legal obligations.
 
@@ -11233,7 +11675,7 @@ We do not sell your personal information. We share only the information reasonab
 - Hosting, database, and storage providers: To operate our website, APIs, database, and invoice/media storage.
 - Payment gateway (Razorpay): To process online payments, refunds, and payment verification.
 - Courier and logistics partners (e.g., ST Courier): To ship orders and provide tracking updates.
-- Messaging provider (Meta WhatsApp Cloud API): To deliver OTP codes and transactional order updates.
+- Messaging provider (Meta WhatsApp Cloud API): To deliver transactional order status updates.
 - Legal or regulatory authorities: Where disclosure is required by law or necessary to protect legal rights, safety, or security.
 
 ## 5. Google Sign-In Data
@@ -11242,12 +11684,16 @@ We do not sell your personal information. We share only the information reasonab
 - You can revoke access anytime at https://security.google.com/settings/security/permissions.
 
 ## 6. Data Storage and Security
-- We apply reasonable technical and organizational safeguards — including HTTPS encryption, server-side verification, access controls, hashed OTP storage with short expiry, and request rate limiting — to protect personal information.
-- No electronic storage or transmission can be guaranteed 100% secure. Please protect your login credentials and OTP codes and contact us if you suspect unauthorized access.
+- We apply reasonable technical and organizational safeguards — including HTTPS encryption, server-side Google OAuth verification, access controls, and request rate limiting — to protect personal information.
+- No electronic storage or transmission can be guaranteed 100% secure. Please protect your Google account and contact us if you suspect unauthorized access.
 
 ## 7. Data Retention & Account Deletion
 - We retain personal information only as long as reasonably necessary to fulfill orders, manage accounts, resolve disputes, prevent fraud, and meet statutory tax/GST and accounting obligations.
-- You may request access, correction, or deletion of your account and personal information by contacting support@neydhalclothing.in. Records required for tax/GST invoices, credit notes, payment audits, or legal compliance will be retained strictly as required by law.
+- You may delete your account directly in My Account -> Delete Account (fastest self-service method), or visit https://www.neydhalclothing.in/account-deletion and email support@neydhalclothing.in (subject: Account Deletion Request) or call/WhatsApp +91 88073 92520 from your registered email address or mobile number without signing in.
+- Immediate Deactivation: Confirmed requests deactivate your account right away, sign out all active sessions, and stop push notification subscriptions.
+- 15-Day Restore Window: For 15 calendar days after deactivation, you may restore your account simply by signing back in with the same email or mobile number.
+- Permanent Deletion: After 15 days, your personal profile, login credentials, Google Sign-In link, Recovery PIN hash, saved delivery addresses, wishlist, saved bag, and preferences are permanently deleted and cannot be recovered.
+- Retention Exceptions: Completed GST tax invoices, credit notes, payment/refund audit references, active/disputed order fulfillment records, security/fraud-prevention logs, and statutory tax/accounting records are retained strictly as required by law.
 
 ## 8. Children's Privacy & Third-Party Links
 - Our website is not intended for children where prohibited by applicable law. If you believe a child has submitted personal data improperly, please contact us so we can review and delete it.
@@ -23580,10 +24026,14 @@ export function createApiApp(): express.Express {
         );
 
       if (custMatch && intent !== 'register') {
-        if (!custMatch.googleSub || !custMatch.googleEmail || (!custMatch.avatarUrl && verified.picture)) {
+        const delCheck = await resolveCustomerDeletionOnLogin(res, custMatch);
+        if (delCheck.blocked) return;
+        const activeMatch = delCheck.customer;
+
+        if (!activeMatch.googleSub || !activeMatch.googleEmail || (!activeMatch.avatarUrl && verified.picture)) {
           const now = new Date().toISOString();
-          const nextEmail = custMatch.googleEmail || verified.email;
-          const nextPic = custMatch.avatarUrl || verified.picture;
+          const nextEmail = activeMatch.googleEmail || verified.email;
+          const nextPic = activeMatch.avatarUrl || verified.picture;
           if (supabaseAdmin && custStore.source === 'supabase') {
             await supabaseAdmin
               .from('customer_users')
@@ -23593,11 +24043,11 @@ export function createApiApp(): express.Express {
                 avatar_url: nextPic,
                 updated_at: now,
               })
-              .eq('id', custMatch.id);
+              .eq('id', activeMatch.id);
             invalidateCustomerStoreCache();
           } else {
             custStore.customers = custStore.customers.map((c) =>
-              c.id === custMatch.id
+              c.id === activeMatch.id
                 ? { ...c, googleSub: verified.sub, googleEmail: nextEmail, avatarUrl: nextPic, updatedAt: now }
                 : c
             );
@@ -23605,12 +24055,13 @@ export function createApiApp(): express.Express {
           }
         }
         clearNamedCookie(req, res, CUSTOMER_GOOGLE_PENDING_COOKIE, '/');
-        const token = await issueCustomerSession(req, res, custMatch);
+        const token = await issueCustomerSession(req, res, activeMatch);
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           ok: true,
           authenticated: true,
-          customer: sanitizeCustomerForClient(custMatch),
+          restoredFromDeletion: delCheck.restored,
+          customer: sanitizeCustomerForClient(activeMatch),
           token,
         });
         return;
@@ -23642,68 +24093,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/customer/auth/login', async (req, res) => {
-    try {
-      const clientIp = req.ip || 'unknown';
-      if (!checkRateLimit(`cust-login:${clientIp}`)) {
-        res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
-        return;
-      }
-
-      const rawIdentifier =
-        typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-      if (!rawIdentifier) {
-        res.status(400).json({ error: 'Please enter your WhatsApp number or email address.' });
-        return;
-      }
-
-      const identEmail = rawIdentifier.includes('@') ? rawIdentifier.toLowerCase() : '';
-      const identPhone = normalizePhoneDigits(rawIdentifier);
-      const store = await readCustomerAuthStore();
-
-      const customer = store.customers.find((c) => {
-        if (identEmail) {
-          return (
-            (c.email && c.email.toLowerCase() === identEmail) ||
-            (c.googleEmail && c.googleEmail.toLowerCase() === identEmail)
-          );
-        }
-        return Boolean(identPhone && identPhone.length >= 10 && c.whatsappNumber === identPhone);
-      });
-
-      if (!customer) {
-        res.status(404).json({
-          error: 'No registered customer account found. Please register to continue.',
-          code: 'NOT_REGISTERED',
-          identifier: rawIdentifier,
-        });
-        return;
-      }
-
-      if (!customer.passwordHash || customer.passwordHash.startsWith(RECOVERY_PIN_FALLBACK_PREFIX) || !customer.salt) {
-        res.status(400).json({
-          error: 'This account was registered with Google. Please use "Sign in with Google".',
-          code: 'USE_GOOGLE',
-        });
-        return;
-      }
-
-      if (!verifySecret(password, customer.passwordHash, customer.salt)) {
-        res.status(401).json({ error: 'Incorrect password. Please try again.' });
-        return;
-      }
-
-      const token = await issueCustomerSession(req, res, customer);
-      clearNamedCookie(req, res, CUSTOMER_GOOGLE_PENDING_COOKIE, '/');
-      res.json({ ok: true, customer: sanitizeCustomerForClient(customer), token });
-    } catch (err) {
-      const diag = getSupabaseDiagnostic(err);
-      console.error(`Customer login failed: ${diag.rawMessage}`);
-      res.status(500).json({ error: 'Customer sign-in failed. Please try again.' });
-    }
-  });
+  // Customer sign-in uses Google OAuth 2.0 Direct exclusively (/api/customer/auth/google/verify-id-token).
 
   interface CustomerRecoveryOrderRow {
     id: string;
@@ -24729,63 +25119,8 @@ export function createApiApp(): express.Express {
   });
 
   // =========================================================================
-  // WHATSAPP CLOUD API (GRAPH API v27.0) WEBHOOK & OTP AUTHENTICATION
+  // WHATSAPP CLOUD API WEBHOOK (Order updates only — OTP login removed)
   // =========================================================================
-  interface LocalWhatsAppOtpRecord {
-    id: string;
-    phone: string;
-    otp_hash: string;
-    otp_salt: string;
-    purpose: 'login' | 'recovery' | 'link';
-    expires_at: string;
-    attempts: number;
-    used_at: string | null;
-    request_ip: string;
-    created_at: string;
-  }
-
-  let whatsappOtpsTableSupported = true;
-  const WHATSAPP_OTP_TTL_MS = 5 * 60 * 1000;
-  const WHATSAPP_OTP_MAX_ATTEMPTS = 5;
-
-  function readLocalWhatsAppOtps(): LocalWhatsAppOtpRecord[] {
-    try {
-      ensureDataDir();
-      if (!fs.existsSync(WHATSAPP_OTPS_STORE_FILE)) return [];
-      const parsed = JSON.parse(fs.readFileSync(WHATSAPP_OTPS_STORE_FILE, 'utf8'));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function writeLocalWhatsAppOtps(rows: LocalWhatsAppOtpRecord[]): void {
-    try {
-      ensureDataDir();
-      const tmp = `${WHATSAPP_OTPS_STORE_FILE}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(rows.slice(-200), null, 2), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmp, WHATSAPP_OTPS_STORE_FILE);
-    } catch (err) {
-      console.error('Failed to write local WhatsApp OTP fallback store:', err);
-    }
-  }
-
-  function findCustomerByNormalizedPhone(
-    customers: CustomerUserRecord[],
-    normalizedWaPhone: string
-  ): CustomerUserRecord | undefined {
-    const clean10 =
-      normalizedWaPhone.length === 12 && normalizedWaPhone.startsWith('91')
-        ? normalizedWaPhone.slice(2)
-        : normalizedWaPhone;
-    return customers.find((c) => {
-      const storedDigits = String(c.whatsappNumber || '').replace(/\D+/g, '');
-      if (!storedDigits) return false;
-      const storedNorm = normalizeWhatsAppPhone(storedDigits);
-      return storedNorm === normalizedWaPhone || storedDigits === clean10 || storedDigits === normalizedWaPhone;
-    });
-  }
-
   app.get('/api/whatsapp/webhook', (req, res) => {
     const mode = String(req.query['hub.mode'] || '').trim();
     const verifyToken = String(req.query['hub.verify_token'] || '').trim();
@@ -24800,387 +25135,6 @@ export function createApiApp(): express.Express {
   app.post('/api/whatsapp/webhook', (_req, res) => {
     // Acknowledge receipt immediately per Meta Cloud API spec (order template routing disabled)
     res.status(200).type('text/plain').send('EVENT_RECEIVED');
-  });
-
-  app.post('/api/auth/send-otp', async (req, res) => {
-    try {
-      if (!isSameOriginStateChange(req)) {
-        res.status(403).json({ error: 'Cross-origin OTP requests are not allowed.' });
-        return;
-      }
-
-      const clientIp = req.ip || 'unknown';
-      if (!checkRateLimit(`wa-otp-ip:${clientIp}`, 10, 15 * 60 * 1000)) {
-        res.status(429).json({ error: 'Too many OTP requests from this network. Please try again later.' });
-        return;
-      }
-
-      const normalizedPhone = normalizeWhatsAppPhone(req.body?.phone ?? req.body?.whatsappNumber ?? req.body?.phoneNumber);
-      if (!normalizedPhone) {
-        res.status(400).json({ error: 'Please enter a valid 10-digit WhatsApp mobile number.' });
-        return;
-      }
-
-      if (!checkRateLimit(`wa-otp-cooldown:${normalizedPhone}`, 1, 30 * 1000)) {
-        res.status(429).json({ error: 'Please wait 30 seconds before requesting another OTP.' });
-        return;
-      }
-      if (!checkRateLimit(`wa-otp-phone:${normalizedPhone}`, 5, 15 * 60 * 1000)) {
-        res.status(429).json({ error: 'Too many OTP requests for this phone number. Please try again in 15 minutes.' });
-        return;
-      }
-
-      const rawPurpose = String(req.body?.purpose || 'login').trim().toLowerCase();
-      const purpose: 'login' | 'recovery' | 'link' =
-        rawPurpose === 'recovery' ? 'recovery' : rawPurpose === 'link' ? 'link' : 'login';
-
-      const otp = String(crypto.randomInt(100000, 1000000));
-      const { hash, salt } = hashOtpCode(otp);
-      const now = new Date();
-      const expiresAt = new Date(now.getTime() + WHATSAPP_OTP_TTL_MS);
-      const otpRecord: LocalWhatsAppOtpRecord = {
-        id: `otp-${now.getTime()}-${crypto.randomBytes(6).toString('hex')}`,
-        phone: normalizedPhone,
-        otp_hash: hash,
-        otp_salt: salt,
-        purpose,
-        expires_at: expiresAt.toISOString(),
-        attempts: 0,
-        used_at: null,
-        request_ip: clientIp.slice(0, 64),
-        created_at: now.toISOString(),
-      };
-
-      if (supabaseAdmin && whatsappOtpsTableSupported) {
-        const fifteenMinAgo = new Date(now.getTime() - 15 * 60 * 1000).toISOString();
-        const { count: recentCount, error: countErr } = await supabaseAdmin
-          .from('whatsapp_otps')
-          .select('id', { count: 'exact', head: true })
-          .eq('phone', normalizedPhone)
-          .gte('created_at', fifteenMinAgo);
-        if (countErr) {
-          if (isMissingTableNamedError(countErr, 'whatsapp_otps')) {
-            whatsappOtpsTableSupported = false;
-          } else {
-            throw countErr;
-          }
-        } else if ((recentCount || 0) >= 5) {
-          res.status(429).json({ error: 'Too many OTP requests for this phone number. Please try again in 15 minutes.' });
-          return;
-        }
-      }
-
-      if (supabaseAdmin && whatsappOtpsTableSupported) {
-        const { error: insErr } = await supabaseAdmin.from('whatsapp_otps').insert([otpRecord]);
-        if (insErr) {
-          if (isMissingTableNamedError(insErr, 'whatsapp_otps')) {
-            whatsappOtpsTableSupported = false;
-            const rows = readLocalWhatsAppOtps().filter((r) => new Date(r.expires_at).getTime() > now.getTime() - 60000);
-            rows.push(otpRecord);
-            writeLocalWhatsAppOtps(rows);
-          } else {
-            throw insErr;
-          }
-        }
-      } else {
-        const rows = readLocalWhatsAppOtps().filter((r) => new Date(r.expires_at).getTime() > now.getTime() - 60000);
-        rows.push(otpRecord);
-        writeLocalWhatsAppOtps(rows);
-      }
-
-      const sendResult = await sendWhatsAppLoginOtp({ phone: normalizedPhone, otp });
-      if (!sendResult.ok) {
-        // Mark failed OTP record as used so it cannot linger unused
-        if (supabaseAdmin && whatsappOtpsTableSupported) {
-          await supabaseAdmin
-            .from('whatsapp_otps')
-            .update({ used_at: new Date().toISOString() })
-            .eq('id', otpRecord.id);
-        }
-        res.status(sendResult.skipped ? 503 : 502).json({
-          error: sendResult.skipped
-            ? 'WhatsApp OTP service is not configured yet. Please use Google Sign-In.'
-            : 'Could not send WhatsApp OTP right now. Please try again shortly.',
-          errorCode: sendResult.errorCode,
-        });
-        return;
-      }
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ok: true,
-        phone: normalizedPhone,
-        expiresInSeconds: Math.floor(WHATSAPP_OTP_TTL_MS / 1000),
-      });
-    } catch (err) {
-      const diag = getSupabaseDiagnostic(err);
-      console.error(`Send WhatsApp OTP failed: ${diag.rawMessage}`);
-      res.status(500).json({ error: 'Could not send OTP. Please try again.' });
-    }
-  });
-
-  app.post('/api/auth/verify-otp', async (req, res) => {
-    try {
-      if (!isSameOriginStateChange(req)) {
-        res.status(403).json({ error: 'Cross-origin OTP verification requests are not allowed.' });
-        return;
-      }
-
-      const clientIp = req.ip || 'unknown';
-      if (!checkRateLimit(`wa-otp-verify-ip:${clientIp}`, 20, 15 * 60 * 1000)) {
-        res.status(429).json({ error: 'Too many verification attempts. Please wait 15 minutes.' });
-        return;
-      }
-
-      const normalizedPhone = normalizeWhatsAppPhone(req.body?.phone ?? req.body?.whatsappNumber ?? req.body?.phoneNumber);
-      const otpInput = String(req.body?.otp || '').replace(/\D+/g, '');
-      if (!normalizedPhone || !/^\d{6}$/.test(otpInput)) {
-        res.status(400).json({ error: 'Please enter a valid phone number and 6-digit OTP.' });
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      let matchedRecord: LocalWhatsAppOtpRecord | null = null;
-      let usingSupabaseOtp = false;
-
-      if (supabaseAdmin && whatsappOtpsTableSupported) {
-        const { data: rows, error: fetchErr } = await supabaseAdmin
-          .from('whatsapp_otps')
-          .select('*')
-          .eq('phone', normalizedPhone)
-          .is('used_at', null)
-          .gt('expires_at', nowIso)
-          .order('created_at', { ascending: false })
-          .limit(1);
-        if (fetchErr) {
-          if (isMissingTableNamedError(fetchErr, 'whatsapp_otps')) {
-            whatsappOtpsTableSupported = false;
-          } else {
-            throw fetchErr;
-          }
-        } else {
-          usingSupabaseOtp = true;
-          matchedRecord = Array.isArray(rows) && rows[0] ? (rows[0] as LocalWhatsAppOtpRecord) : null;
-        }
-      }
-
-      if (!usingSupabaseOtp) {
-        const nowMs = Date.now();
-        const localRows = readLocalWhatsAppOtps();
-        const candidates = localRows
-          .filter((r) => r.phone === normalizedPhone && !r.used_at && new Date(r.expires_at).getTime() > nowMs)
-          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-        matchedRecord = candidates[0] || null;
-      }
-
-      if (!matchedRecord) {
-        res.status(400).json({ error: 'OTP expired or not found. Please request a new OTP.' });
-        return;
-      }
-
-      if ((matchedRecord.attempts || 0) >= WHATSAPP_OTP_MAX_ATTEMPTS) {
-        res.status(429).json({ error: 'Maximum OTP attempts exceeded. Please request a new OTP.' });
-        return;
-      }
-
-      const isValid = verifyOtpCode(otpInput, matchedRecord.otp_hash, matchedRecord.otp_salt);
-      if (!isValid) {
-        const nextAttempts = (matchedRecord.attempts || 0) + 1;
-        if (usingSupabaseOtp && supabaseAdmin) {
-          await supabaseAdmin
-            .from('whatsapp_otps')
-            .update({
-              attempts: nextAttempts,
-              ...(nextAttempts >= WHATSAPP_OTP_MAX_ATTEMPTS ? { used_at: nowIso } : {}),
-            })
-            .eq('id', matchedRecord.id);
-        } else {
-          const updatedLocal = readLocalWhatsAppOtps().map((r) =>
-            r.id === matchedRecord!.id
-              ? {
-                  ...r,
-                  attempts: nextAttempts,
-                  ...(nextAttempts >= WHATSAPP_OTP_MAX_ATTEMPTS ? { used_at: nowIso } : {}),
-                }
-              : r
-          );
-          writeLocalWhatsAppOtps(updatedLocal);
-        }
-        res.status(401).json({ error: 'Incorrect OTP code. Please check and try again.' });
-        return;
-      }
-
-      // Mark OTP as used
-      if (usingSupabaseOtp && supabaseAdmin) {
-        await supabaseAdmin
-          .from('whatsapp_otps')
-          .update({ used_at: nowIso, attempts: (matchedRecord.attempts || 0) + 1 })
-          .eq('id', matchedRecord.id);
-      } else {
-        const updatedLocal = readLocalWhatsAppOtps().map((r) =>
-          r.id === matchedRecord!.id ? { ...r, used_at: nowIso, attempts: (r.attempts || 0) + 1 } : r
-        );
-        writeLocalWhatsAppOtps(updatedLocal);
-      }
-
-      const directIdToken =
-        typeof req.body?.googleIdToken === 'string'
-          ? req.body.googleIdToken.trim()
-          : typeof req.body?.credential === 'string'
-            ? req.body.credential.trim()
-            : '';
-
-      let pendingGoogle = directIdToken ? null : getPendingGoogleCustomerProfile(req);
-      if (directIdToken) {
-        const verifiedDirect = await verifyGoogleIdToken(directIdToken);
-        if (!verifiedDirect) {
-          res.status(401).json({ error: 'Your Google ID token is invalid or expired. Please sign in with Google again.' });
-          return;
-        }
-        pendingGoogle = {
-          sub: verifiedDirect.sub,
-          email: verifiedDirect.email,
-          name: verifiedDirect.name,
-          picture: verifiedDirect.picture,
-        };
-      }
-
-      const store = await readCustomerAuthStore({ forceRefresh: true });
-      const existingByPhone = findCustomerByNormalizedPhone(store.customers, normalizedPhone);
-      const isRecoveryOrLink =
-        matchedRecord.purpose === 'recovery' ||
-        matchedRecord.purpose === 'link' ||
-        req.body?.linkGoogle === true ||
-        Boolean(pendingGoogle);
-
-      // Account recovery / re-linking flow: map the new Google OAuth identity onto the existing user record
-      if (existingByPhone && pendingGoogle && isRecoveryOrLink) {
-        const newGoogleEmail = normalizeGoogleEmail(pendingGoogle.email);
-        const duplicateByNewGoogle = store.customers.find(
-          (c) => c.id !== existingByPhone.id && c.googleSub && c.googleSub === pendingGoogle!.sub
-        );
-        const nextSessionVersion = (existingByPhone.sessionVersion || 1) + 1;
-        const linkedCustomer: CustomerUserRecord = {
-          ...existingByPhone,
-          email: newGoogleEmail || existingByPhone.email,
-          googleSub: pendingGoogle.sub,
-          googleEmail: newGoogleEmail || existingByPhone.googleEmail,
-          avatarUrl: pendingGoogle.picture || existingByPhone.avatarUrl || '',
-          sessionVersion: nextSessionVersion,
-          updatedAt: nowIso,
-        };
-
-        if (supabaseAdmin && store.source === 'supabase') {
-          if (duplicateByNewGoogle) {
-            if (ordersCustomerColumnsSupported) {
-              await supabaseAdmin
-                .from('orders')
-                .update({
-                  customer_id: existingByPhone.id,
-                  customer_email: linkedCustomer.email,
-                })
-                .eq('customer_id', duplicateByNewGoogle.id);
-            }
-            if (productReviewsTableSupported) {
-              await supabaseAdmin
-                .from('product_reviews')
-                .update({ customer_id: existingByPhone.id })
-                .eq('customer_id', duplicateByNewGoogle.id);
-            }
-            const { error: delDupErr } = await supabaseAdmin
-              .from('customer_users')
-              .delete()
-              .eq('id', duplicateByNewGoogle.id);
-            if (delDupErr) throw delDupErr;
-          }
-
-          const { error: updCustErr } = await supabaseAdmin
-            .from('customer_users')
-            .update({
-              email: linkedCustomer.email,
-              google_sub: linkedCustomer.googleSub,
-              google_email: linkedCustomer.googleEmail,
-              avatar_url: linkedCustomer.avatarUrl,
-              ...(customerSessionVersionColSupported ? { session_version: nextSessionVersion } : {}),
-              updated_at: nowIso,
-            })
-            .eq('id', existingByPhone.id);
-          if (updCustErr) throw updCustErr;
-          invalidateCustomerStoreCache();
-        } else {
-          store.customers = store.customers
-            .filter((c) => !duplicateByNewGoogle || c.id !== duplicateByNewGoogle.id)
-            .map((c) => (c.id === existingByPhone.id ? linkedCustomer : c));
-          writeLocalCustomerAuthStore(store);
-        }
-
-        clearNamedCookie(req, res, CUSTOMER_GOOGLE_PENDING_COOKIE, '/');
-        const ownerVerifyToken = signPayloadToken(
-          {
-            purpose: 'customer_owner_recovery_verify',
-            nonce: crypto.randomBytes(16).toString('hex'),
-            customerId: linkedCustomer.id,
-            whatsappNumber: existingByPhone.whatsappNumber,
-            forGoogleSub: pendingGoogle.sub,
-            verifiedBy: 'whatsapp_otp',
-          },
-          300
-        );
-        const token = await issueCustomerSession(req, res, linkedCustomer);
-        res.setHeader('Cache-Control', 'no-store');
-        res.json({
-          ok: true,
-          authenticated: true,
-          linked: true,
-          verifiedBy: 'whatsapp_otp',
-          ownerVerifyToken,
-          customer: sanitizeCustomerForClient(linkedCustomer),
-          token,
-        });
-        return;
-      }
-
-      if (existingByPhone) {
-        clearNamedCookie(req, res, CUSTOMER_GOOGLE_PENDING_COOKIE, '/');
-        const token = await issueCustomerSession(req, res, existingByPhone);
-        res.setHeader('Cache-Control', 'no-store');
-        res.json({
-          ok: true,
-          authenticated: true,
-          customer: sanitizeCustomerForClient(existingByPhone),
-          token,
-        });
-        return;
-      }
-
-      // No account exists yet for this phone number — return a short-lived verified phone token
-      const clean10 =
-        normalizedPhone.length === 12 && normalizedPhone.startsWith('91')
-          ? normalizedPhone.slice(2)
-          : normalizedPhone;
-      const phoneVerifyToken = signPayloadToken(
-        {
-          purpose: 'customer_whatsapp_otp_verified',
-          nonce: crypto.randomBytes(16).toString('hex'),
-          phone: normalizedPhone,
-          phone10: clean10,
-        },
-        600
-      );
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ok: true,
-        authenticated: false,
-        verified: true,
-        needsRegister: true,
-        phone: normalizedPhone,
-        phoneVerifyToken,
-      });
-    } catch (err) {
-      const diag = getSupabaseDiagnostic(err);
-      console.error(`Verify WhatsApp OTP failed: ${diag.rawMessage}`);
-      res.status(500).json({ error: 'Could not verify OTP. Please try again.' });
-    }
   });
 
   // =========================================================================
@@ -25345,13 +25299,18 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      // Enforce deletion lifecycle: block permanently deleted / expired accounts, auto-restore within 15 days
+      const delCheck = await resolveCustomerDeletionOnLogin(res, targetCustomer);
+      if (delCheck.blocked) return;
+      const activeTargetCustomer = delCheck.customer;
+
       // Check contact uniqueness against other accounts
-      const nextWhatsapp = rawNewPhone || targetCustomer.whatsappNumber;
-      const nextEmail = effectiveNewEmail || targetCustomer.email;
+      const nextWhatsapp = rawNewPhone || activeTargetCustomer.whatsappNumber;
+      const nextEmail = effectiveNewEmail || activeTargetCustomer.email;
 
       if (
         nextWhatsapp &&
-        store.customers.some((c) => c.id !== targetCustomer.id && c.whatsappNumber === nextWhatsapp)
+        store.customers.some((c) => c.id !== activeTargetCustomer.id && c.whatsappNumber === nextWhatsapp)
       ) {
         res.status(409).json({
           error: 'That new mobile number is already linked to another account. Please use a different number.',
@@ -25361,7 +25320,7 @@ export function createApiApp(): express.Express {
 
       const duplicateByPendingGoogle = pendingGoogle
         ? store.customers.find(
-            (c) => c.id !== targetCustomer.id && c.googleSub && c.googleSub === pendingGoogle.sub
+            (c) => c.id !== activeTargetCustomer.id && c.googleSub && c.googleSub === pendingGoogle.sub
           )
         : undefined;
 
@@ -25369,7 +25328,7 @@ export function createApiApp(): express.Express {
         effectiveNewEmail &&
         store.customers.some(
           (c) =>
-            c.id !== targetCustomer.id &&
+            c.id !== activeTargetCustomer.id &&
             (!duplicateByPendingGoogle || c.id !== duplicateByPendingGoogle.id) &&
             ((c.email && normalizeGoogleEmail(c.email) === effectiveNewEmail) ||
               (c.googleEmail && normalizeGoogleEmail(c.googleEmail) === effectiveNewEmail))
@@ -25382,15 +25341,15 @@ export function createApiApp(): express.Express {
       }
 
       const nowIso = new Date().toISOString();
-      const nextSessionVersion = (targetCustomer.sessionVersion || 1) + 1;
+      const nextSessionVersion = (activeTargetCustomer.sessionVersion || 1) + 1;
       // If recovering with a new Google sign-in, map it directly.
       // Otherwise detach the old lost Google identity so it can no longer sign into this account.
       const nextGoogleSub = pendingGoogle ? pendingGoogle.sub : '';
       const nextGoogleEmail = pendingGoogle ? normalizeGoogleEmail(pendingGoogle.email) : '';
-      const nextAvatarUrl = pendingGoogle?.picture || targetCustomer.avatarUrl || '';
+      const nextAvatarUrl = pendingGoogle?.picture || activeTargetCustomer.avatarUrl || '';
 
       const recoveredCustomer: CustomerUserRecord = {
-        ...targetCustomer,
+        ...activeTargetCustomer,
         email: nextEmail,
         whatsappNumber: nextWhatsapp,
         googleSub: nextGoogleSub,
@@ -25459,6 +25418,7 @@ export function createApiApp(): express.Express {
         ok: true,
         authenticated: true,
         recovered: true,
+        restoredFromDeletion: delCheck.restored,
         googleLinked: Boolean(nextGoogleSub),
         customer: sanitizeCustomerForClient(recoveredCustomer),
         token,
@@ -25490,6 +25450,304 @@ export function createApiApp(): express.Express {
     }
   }
 
+  async function fetchScopedCustomerOrderRows(
+    customer: CustomerUserRecord,
+    limitPerQuery = 100
+  ): Promise<Array<Record<string, unknown>>> {
+    if (!supabaseAdmin) return [];
+
+    const wa10 = normalizePhoneDigits(customer.whatsappNumber);
+    const waVariants = Array.from(
+      new Set(
+        [
+          customer.whatsappNumber,
+          wa10,
+          wa10.length === 10 ? `91${wa10}` : '',
+          wa10.length === 10 ? `+91${wa10}` : '',
+        ].filter(Boolean)
+      )
+    );
+    const emailVariants = Array.from(
+      new Set(
+        [normalizeGoogleEmail(customer.email), normalizeGoogleEmail(customer.googleEmail)].filter(Boolean)
+      )
+    );
+
+    const runOrderQueries = async (): Promise<Array<Record<string, unknown>>> => {
+      const queries: Array<PromiseLike<{ data: unknown[] | null; error: unknown }>> = [];
+      const cols = getOrderAdminColumns() as '*';
+
+      if (ordersCustomerColumnsSupported && customer.id) {
+        queries.push(
+          supabaseAdmin!
+            .from('orders')
+            .select(cols)
+            .eq('customer_id', customer.id)
+            .order('created_at', { ascending: false })
+            .limit(limitPerQuery)
+        );
+      }
+      if (ordersCustomerColumnsSupported) {
+        for (const email of emailVariants) {
+          queries.push(
+            supabaseAdmin!
+              .from('orders')
+              .select(cols)
+              .ilike('customer_email', email)
+              .order('created_at', { ascending: false })
+              .limit(limitPerQuery)
+          );
+        }
+      }
+      if (waVariants.length > 0) {
+        queries.push(
+          supabaseAdmin!
+            .from('orders')
+            .select(cols)
+            .in('customer_phone_wa', waVariants)
+            .order('created_at', { ascending: false })
+            .limit(limitPerQuery)
+        );
+        queries.push(
+          supabaseAdmin!
+            .from('orders')
+            .select(cols)
+            .in('customer_phone', waVariants)
+            .order('created_at', { ascending: false })
+            .limit(limitPerQuery)
+        );
+      }
+
+      if (queries.length === 0) return [];
+
+      const results = await Promise.all(queries);
+      for (const r of results) {
+        if (r.error && detectAndDisableUnsupportedOrderColumn(r.error)) {
+          return runOrderQueries();
+        }
+        if (r.error) throw r.error;
+      }
+
+      const byId = new Map<string, Record<string, unknown>>();
+      for (const r of results) {
+        (r.data || []).forEach((row) => {
+          const rec = row as Record<string, unknown>;
+          const id = String(rec.id || '');
+          if (id && !byId.has(id)) {
+            byId.set(id, rec);
+          }
+        });
+      }
+      return Array.from(byId.values());
+    };
+
+    return runOrderQueries();
+  }
+
+  function sanitizeOrderNotifThumbnail(raw: unknown): string | null {
+    const s = String(raw || '').trim();
+    if (!s || /^data:/i.test(s)) return null;
+    if (s.startsWith('/') && !s.startsWith('//')) return s;
+    if (/^https?:\/\//i.test(s)) return s;
+    return null;
+  }
+
+  app.get('/api/customer/order-notifications', requireCustomer, async (req, res) => {
+    const customer = (req as express.Request & { customerUser?: CustomerUserRecord }).customerUser!;
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+    res.setHeader('Vary', 'Cookie');
+
+    if (!supabaseAdmin) {
+      res.json({ ok: true, customerId: customer.id, notifications: [] });
+      return;
+    }
+
+    try {
+      const rawRows = await fetchScopedCustomerOrderRows(customer, 25);
+      const mapped = rawRows
+        .map(mapOrderRowToClient)
+        .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+        .slice(0, 25);
+      const enriched = await enrichOrdersWithProductImages(mapped);
+
+      const items: Array<{
+        id: string;
+        category: 'order';
+        stage: string;
+        orderId: string;
+        orderNumber: string;
+        title: string;
+        message: string;
+        productImage: string | null;
+        targetUrl: string;
+        createdAt: string;
+      }> = [];
+
+      for (const order of enriched) {
+        const orderRef = String(order.orderNumber || order.id).trim();
+        const targetUrl = `/my-orders.html?order=${encodeURIComponent(orderRef)}`;
+        const firstItem =
+          Array.isArray(order.items) && order.items[0] && typeof order.items[0] === 'object'
+            ? (order.items[0] as Record<string, unknown>)
+            : null;
+        const thumb = firstItem
+          ? sanitizeOrderNotifThumbnail(firstItem.image_url || firstItem.imageUrl || firstItem.image)
+          : null;
+        const totalNum = Number(order.subtotal) || 0;
+        const totalStr = totalNum > 0 ? `₹${Math.round(totalNum).toLocaleString('en-IN')}` : '';
+        const baseTs = order.createdAt || new Date().toISOString();
+
+        const refundObj =
+          order.refundDetails && typeof order.refundDetails === 'object'
+            ? (order.refundDetails as Record<string, unknown>)
+            : null;
+        const refundAmt = Number(refundObj?.refundAmount ?? refundObj?.amount ?? 0);
+        const dispatchObj =
+          order.dispatchDetails && typeof order.dispatchDetails === 'object'
+            ? (order.dispatchDetails as Record<string, unknown>)
+            : null;
+        const courierName = String(dispatchObj?.courierName || '').trim();
+        const awbNumber = String(dispatchObj?.awbNumber || '').trim();
+
+        const isPaid =
+          order.paymentStatus === 'Paid' ||
+          Boolean(order.paidAt) ||
+          order.orderStatus === 'Confirmed' ||
+          order.orderStatus === 'Dispatched' ||
+          order.orderStatus === 'Refunded' ||
+          order.paymentStatus === 'Refunded';
+        let emittedAny = false;
+
+        if (order.orderStatus === 'Refunded' || order.paymentStatus === 'Refunded' || order.refundedAt) {
+          const isPartial = isPartialRefundAmount(refundAmt, totalNum);
+          const amtBit =
+            Number.isFinite(refundAmt) && refundAmt > 0
+              ? ` of ₹${Math.round(refundAmt).toLocaleString('en-IN')}`
+              : '';
+          const stage = isPartial ? 'Partial Refund Initiated' : 'Refund Initiated';
+          items.push({
+            id: `order:${order.id}:${isPartial ? 'partial-refund' : 'refund'}`,
+            category: 'order',
+            stage,
+            orderId: order.id,
+            orderNumber: orderRef,
+            title: `${stage} · ${orderRef}`,
+            message: `A ${isPartial ? 'partial ' : ''}refund${amtBit} has been initiated. Tap to view details in My Orders.`,
+            productImage: thumb,
+            targetUrl,
+            createdAt: String(order.refundedAt || baseTs),
+          });
+          emittedAny = true;
+        }
+
+        if (order.orderStatus === 'Cancelled' || order.cancelledAt) {
+          const reasonBit = String(order.cancellationReason || '').trim();
+          items.push({
+            id: `order:${order.id}:cancelled`,
+            category: 'order',
+            stage: 'Cancelled',
+            orderId: order.id,
+            orderNumber: orderRef,
+            title: `Order Cancelled · ${orderRef}`,
+            message: reasonBit
+              ? `Your order was cancelled (${reasonBit.slice(0, 110)}). Tap to view details.`
+              : 'Your order was cancelled. Tap to view refund and order details.',
+            productImage: thumb,
+            targetUrl,
+            createdAt: String(order.cancelledAt || baseTs),
+          });
+          emittedAny = true;
+        }
+
+        if (order.orderStatus === 'Dispatched' || order.dispatchedAt) {
+          const trackingBit =
+            courierName && awbNumber
+              ? ` via ${courierName} (AWB: ${awbNumber})`
+              : courierName
+                ? ` via ${courierName}`
+                : awbNumber
+                  ? ` (AWB: ${awbNumber})`
+                  : '';
+          items.push({
+            id: `order:${order.id}:dispatched`,
+            category: 'order',
+            stage: 'Dispatched',
+            orderId: order.id,
+            orderNumber: orderRef,
+            title: `Order Dispatched · ${orderRef}`,
+            message: `Your parcel has been dispatched${trackingBit}. Tap to track in My Orders.`,
+            productImage: thumb,
+            targetUrl,
+            createdAt: String(order.dispatchedAt || baseTs),
+          });
+          emittedAny = true;
+        }
+
+        if (order.packedReady && order.packedReadyAt) {
+          items.push({
+            id: `order:${order.id}:packed`,
+            category: 'order',
+            stage: 'Packed & Ready',
+            orderId: order.id,
+            orderNumber: orderRef,
+            title: `Packed & Ready · ${orderRef}`,
+            message: 'Your order is packed and ready for courier pickup.',
+            productImage: thumb,
+            targetUrl,
+            createdAt: String(order.packedReadyAt || baseTs),
+          });
+          emittedAny = true;
+        }
+
+        if (isPaid) {
+          const payMode = String(order.paymentMode || '').trim();
+          items.push({
+            id: `order:${order.id}:confirmed`,
+            category: 'order',
+            stage: 'Confirmed and Paid',
+            orderId: order.id,
+            orderNumber: orderRef,
+            title: `Order Confirmed · ${orderRef}`,
+            message: `Payment received${totalStr ? ` (${totalStr})` : ''}${payMode ? ` via ${payMode}` : ''}. We're preparing your order for dispatch.`,
+            productImage: thumb,
+            targetUrl,
+            createdAt: String(order.paidAt || baseTs),
+          });
+          emittedAny = true;
+        }
+
+        if (!emittedAny) {
+          items.push({
+            id: `order:${order.id}:placed`,
+            category: 'order',
+            stage: String(order.orderStatus || 'Order Placed'),
+            orderId: order.id,
+            orderNumber: orderRef,
+            title: `Order Placed · ${orderRef}`,
+            message: `Order placed${totalStr ? ` (${totalStr})` : ''}. Tap to view status and payment details in My Orders.`,
+            productImage: thumb,
+            targetUrl,
+            createdAt: String(baseTs),
+          });
+        }
+      }
+
+      items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+      res.json({
+        ok: true,
+        customerId: customer.id,
+        notifications: items.slice(0, 40),
+      });
+    } catch (err) {
+      const diag = getSupabaseDiagnostic(err);
+      console.error(`Customer order notifications fetch failed: ${diag.rawMessage}`);
+      res.status(500).json({ error: 'Could not load your order updates right now.' });
+    }
+  });
+
   app.get('/api/customer/orders', requireCustomer, async (req, res) => {
     const customer = (req as express.Request & { customerUser?: CustomerUserRecord }).customerUser!;
     if (!supabaseAdmin) {
@@ -25503,90 +25761,7 @@ export function createApiApp(): express.Express {
     }
 
     try {
-      const wa10 = normalizePhoneDigits(customer.whatsappNumber);
-      const waVariants = Array.from(
-        new Set(
-          [
-            customer.whatsappNumber,
-            wa10,
-            wa10.length === 10 ? `91${wa10}` : '',
-            wa10.length === 10 ? `+91${wa10}` : '',
-          ].filter(Boolean)
-        )
-      );
-      const emailVariants = Array.from(
-        new Set(
-          [normalizeGoogleEmail(customer.email), normalizeGoogleEmail(customer.googleEmail)].filter(Boolean)
-        )
-      );
-
-      const runOrderQueries = async (): Promise<Array<Record<string, unknown>>> => {
-        const queries: Array<PromiseLike<{ data: unknown[] | null; error: unknown }>> = [];
-        const cols = getOrderAdminColumns() as '*';
-
-        if (ordersCustomerColumnsSupported && customer.id) {
-          queries.push(
-            supabaseAdmin!
-              .from('orders')
-              .select(cols)
-              .eq('customer_id', customer.id)
-              .order('created_at', { ascending: false })
-              .limit(100)
-          );
-        }
-        if (ordersCustomerColumnsSupported) {
-          for (const email of emailVariants) {
-            queries.push(
-              supabaseAdmin!
-                .from('orders')
-                .select(cols)
-                .ilike('customer_email', email)
-                .order('created_at', { ascending: false })
-                .limit(100)
-            );
-          }
-        }
-        if (waVariants.length > 0) {
-          queries.push(
-            supabaseAdmin!
-              .from('orders')
-              .select(cols)
-              .in('customer_phone_wa', waVariants)
-              .order('created_at', { ascending: false })
-              .limit(100)
-          );
-          queries.push(
-            supabaseAdmin!
-              .from('orders')
-              .select(cols)
-              .in('customer_phone', waVariants)
-              .order('created_at', { ascending: false })
-              .limit(100)
-          );
-        }
-
-        const results = await Promise.all(queries);
-        for (const r of results) {
-          if (r.error && detectAndDisableUnsupportedOrderColumn(r.error)) {
-            return runOrderQueries();
-          }
-          if (r.error) throw r.error;
-        }
-
-        const byId = new Map<string, Record<string, unknown>>();
-        for (const r of results) {
-          (r.data || []).forEach((row) => {
-            const rec = row as Record<string, unknown>;
-            const id = String(rec.id || '');
-            if (id && !byId.has(id)) {
-              byId.set(id, rec);
-            }
-          });
-        }
-        return Array.from(byId.values());
-      };
-
-      const rawRows = await runOrderQueries();
+      const rawRows = await fetchScopedCustomerOrderRows(customer, 100);
       const mappedOrders = rawRows
         .map(mapOrderRowToClient)
         .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
@@ -26094,6 +26269,120 @@ export function createApiApp(): express.Express {
       const diag = getSupabaseDiagnostic(err);
       console.error(`Delete customer address failed: ${diag.rawMessage}`);
       res.status(500).json({ error: 'Could not remove saved address.' });
+    }
+  });
+
+  app.post('/api/customer/account/request-deletion', requireCustomer, async (req, res) => {
+    try {
+      if (!isCookieMutationOriginAllowed(req)) {
+        res.status(403).json({ error: 'Cross-origin account deletion requests are not allowed.' });
+        return;
+      }
+
+      const current = (req as express.Request & { customerUser?: CustomerUserRecord }).customerUser!;
+      const confirmText = String(req.body?.confirmText || '').trim().toUpperCase();
+      if (confirmText !== 'DELETE') {
+        res.status(400).json({ error: 'Please type DELETE to confirm account deletion.' });
+        return;
+      }
+
+      const store = await readCustomerAuthStore({ forceRefresh: true });
+      const liveCustomer = store.customers.find((c) => c.id === current.id);
+      if (!liveCustomer) {
+        res.status(404).json({ error: 'Customer account not found.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const scheduledForIso = new Date(
+        Date.now() + ACCOUNT_DELETION_RESTORE_DAYS * 24 * 60 * 60 * 1000
+      ).toISOString();
+      const nextSessionVersion = (liveCustomer.sessionVersion || 1) + 1;
+
+      if (supabaseAdmin && store.source === 'supabase') {
+        const updatePayload: Record<string, unknown> = {
+          updated_at: nowIso,
+        };
+        if (customerSessionVersionColSupported) {
+          updatePayload.session_version = nextSessionVersion;
+        }
+        if (customerDeletionColsSupported) {
+          updatePayload.deletion_requested_at = nowIso;
+          updatePayload.deletion_scheduled_for = scheduledForIso;
+        }
+        const { error } = await supabaseAdmin
+          .from('customer_users')
+          .update(updatePayload)
+          .eq('id', liveCustomer.id);
+        if (
+          error &&
+          (isMissingColumnNamedError(error, 'deletion_requested_at') ||
+            isMissingColumnNamedError(error, 'deletion_scheduled_for'))
+        ) {
+          customerDeletionColsSupported = false;
+          if (customerSessionVersionColSupported) {
+            await supabaseAdmin
+              .from('customer_users')
+              .update({ session_version: nextSessionVersion, updated_at: nowIso })
+              .eq('id', liveCustomer.id);
+          }
+        } else if (error) {
+          throw error;
+        }
+        invalidateCustomerStoreCache();
+      } else {
+        store.customers = store.customers.map((c) =>
+          c.id === liveCustomer.id
+            ? {
+                ...c,
+                sessionVersion: nextSessionVersion,
+                deletionRequestedAt: nowIso,
+                deletionScheduledFor: scheduledForIso,
+                updatedAt: nowIso,
+              }
+            : c
+        );
+        writeLocalCustomerAuthStore(store);
+      }
+
+      const map = await readCustomerDeletionMap(true);
+      map[liveCustomer.id] = {
+        status: 'pending',
+        requestedAt: nowIso,
+        scheduledFor: scheduledForIso,
+        source: 'self_service',
+      };
+      await writeCustomerDeletionMap(map);
+
+      let activeOrdersCount = 0;
+      try {
+        const orderRows = await fetchScopedCustomerOrderRows(liveCustomer, 50);
+        activeOrdersCount = orderRows.filter((row) => {
+          const st = String(row.order_status || '').trim().toLowerCase();
+          return st && st !== 'delivered' && st !== 'cancelled' && st !== 'refunded';
+        }).length;
+      } catch {
+        activeOrdersCount = 0;
+      }
+
+      await revokeCustomerSessionsForIds([liveCustomer.id]);
+      await removeCustomerPushSubscriptions(liveCustomer);
+      clearNamedCookie(req, res, CUSTOMER_SESSION_COOKIE_NAME, '/');
+      clearNamedCookie(req, res, CUSTOMER_GOOGLE_PENDING_COOKIE, '/');
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        deactivated: true,
+        restoreWindowDays: ACCOUNT_DELETION_RESTORE_DAYS,
+        requestedAt: nowIso,
+        scheduledFor: scheduledForIso,
+        activeOrdersCount,
+      });
+    } catch (err) {
+      const diag = getSupabaseDiagnostic(err);
+      console.error(`Customer account deletion request failed: ${diag.rawMessage}`);
+      res.status(500).json({ error: 'Could not process account deletion request. Please try again.' });
     }
   });
 
@@ -33639,10 +33928,36 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Periodic purge for accounts whose 15-day deletion restore window expired (protected by CRON_SECRET)
+  app.get('/api/cron/purge-deleted-accounts', async (req, res) => {
+    if (!isValidCronBearerToken(req.headers.authorization)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    try {
+      const summary = await purgeExpiredPendingDeletions();
+      res.set('Cache-Control', 'no-store');
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      console.error('[AccountDeletion Cron] Purge failed:', err);
+      res.status(500).json({ error: 'Failed to purge expired deleted accounts.' });
+    }
+  });
+
   app.get('/collection.html', (req, res) => {
     const qsIndex = req.originalUrl.indexOf('?');
     const qs = qsIndex >= 0 ? req.originalUrl.slice(qsIndex) : '';
     res.redirect(301, `/search.html${qs}`);
+  });
+
+  app.get('/account-deletion', (_req, res) => {
+    const distCandidate = path.resolve(process.cwd(), 'dist', 'account-deletion.html');
+    const rootCandidate = path.resolve(process.cwd(), 'account-deletion.html');
+    if (fs.existsSync(distCandidate)) {
+      res.sendFile(distCandidate);
+      return;
+    }
+    res.sendFile(rootCandidate);
   });
 
   app.use('/api', (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
