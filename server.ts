@@ -8,6 +8,8 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as webpush from 'web-push';
 import PDFDocument from 'pdfkit';
 import JSZip from 'jszip';
+import QRCode from 'qrcode';
+import sharp from 'sharp';
 import { trackStCourierAwb, type StCourierTrackingResult } from './lib/tracking/stcourier.ts';
 import {
   isPartialRefundAmount,
@@ -3744,6 +3746,13 @@ function detectSafeImageMimeFromBuffer(buf: Buffer): string | null {
     return 'image/webp';
   }
   if (buf.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+  if (
+    buf.length >= 12 &&
+    buf.subarray(4, 8).toString('ascii') === 'ftyp' &&
+    /^(avif|avis|mif1|msf1|heic|heix)$/.test(buf.subarray(8, 12).toString('ascii'))
+  ) {
+    return 'image/avif';
+  }
   return null;
 }
 
@@ -8031,6 +8040,1886 @@ async function renderTaxInvoicePdfBuffer(
           width: pageWidth * 0.35,
           align: 'right',
         });
+
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function sanitizeSafeHttpUrlForQr(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return '';
+}
+
+async function generateQrPngBuffer(data: string, widthPx = 180): Promise<Buffer | null> {
+  const payload = String(data || '').trim();
+  if (!payload) return null;
+  try {
+    return await QRCode.toBuffer(payload, {
+      type: 'png',
+      errorCorrectionLevel: 'M',
+      margin: 1,
+      width: widthPx,
+      color: { dark: '#1C1917', light: '#FFFFFF' },
+    });
+  } catch {
+    return null;
+  }
+}
+
+interface FulfillmentPdfItem {
+  sku: string;
+  title: string;
+  category: string;
+  size: string;
+  variant: string;
+  quantity: number;
+  lineTotal: number;
+  imageUrl: string;
+}
+
+interface FulfillmentPdfOrder {
+  id: string;
+  orderNumber: string;
+  invoiceNumber: string;
+  createdAt: string;
+  paidAt: string | null;
+  dispatchedAt: string | null;
+  orderStatus: string;
+  paymentStatus: string;
+  paymentMode: string;
+  customerName: string;
+  customerPhone: string;
+  customerPhoneWa: string;
+  customerEmail: string;
+  doorNumber: string;
+  streetName: string;
+  townVillage: string;
+  cityName: string;
+  deliveryState: string;
+  pincode: string;
+  deliveryAddress: string;
+  deliveryNotes: string;
+  totalUnits: number;
+  subtotal: number;
+  itemsSubtotal: number;
+  deliveryCharge: number;
+  totalSavings: number;
+  bucketLabel: string;
+  courierName: string;
+  awbNumber: string;
+  trackingLink: string;
+  customerCarePhone: string;
+  customerGstin: string;
+  customerBusinessName: string;
+  customerBillingAddress: string;
+  sellerState: string;
+  gstBreakdown: GstOrderBreakdownResult | null;
+  items: FulfillmentPdfItem[];
+}
+
+function normalizeFulfillmentPdfOrder(raw: Record<string, unknown>, defaultBucketLabel = ''): FulfillmentPdfOrder {
+  const dispatchObj =
+    raw.dispatchDetails && typeof raw.dispatchDetails === 'object'
+      ? (raw.dispatchDetails as Record<string, unknown>)
+      : raw.dispatch_details && typeof raw.dispatch_details === 'object'
+        ? (raw.dispatch_details as Record<string, unknown>)
+        : {};
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items: FulfillmentPdfItem[] = rawItems
+    .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+    .map((it) => {
+      const qty = Math.max(1, Math.round(Number(it.quantity ?? it.qty ?? 1) || 1));
+      const unitPrice = Number(it.unitPrice ?? it.price ?? it.mrp ?? 0) || 0;
+      const lineTotalRaw = Number(it.lineTotal ?? it.total ?? it.amount ?? 0);
+      const lineTotal = Number.isFinite(lineTotalRaw) && lineTotalRaw > 0 ? lineTotalRaw : unitPrice * qty;
+      const rawSize = String(it.size || '').trim();
+      const rawColor = String(it.color || it.colour || '').trim();
+      const rawVariant = String(it.variant || it.blouseOption || '').trim();
+      const categoryRaw = String(it.category || '').trim().toLowerCase();
+      const variantParts = [
+        rawSize && categoryRaw !== 'saree' ? `Size: ${rawSize}` : rawSize && rawSize.toLowerCase() !== 'standard' && rawSize.toLowerCase() !== 'free size' ? rawSize : '',
+        rawColor ? rawColor : '',
+        rawVariant && rawVariant !== rawSize ? rawVariant : '',
+      ].filter(Boolean);
+      const rawImage = String(
+        it.image_url || it.imageUrl || it.image || it.thumbnail || ''
+      ).trim();
+      const imageUrl = rawImage.startsWith('data:image/')
+        ? rawImage.slice(0, 2_000_000)
+        : rawImage.slice(0, 2000);
+      return {
+        sku: String(it.sku || it.productCode || '').trim().slice(0, 60),
+        title: String(it.title || it.name || 'Item').trim().slice(0, 140),
+        category: categoryRaw || 'product',
+        size: rawSize || (categoryRaw === 'saree' ? 'Free Size' : 'Standard'),
+        variant: variantParts.join(' · ').slice(0, 90),
+        quantity: qty,
+        lineTotal: Math.max(0, Number(lineTotal.toFixed(2))),
+        imageUrl,
+      };
+    });
+  const computedUnits = items.reduce((s, it) => s + it.quantity, 0);
+  const id = String(raw.id || '').trim().slice(0, 80);
+  const orderNumber = String(raw.orderNumber || raw.order_number || id || 'ORDER').trim().slice(0, 60);
+  const invoiceNumber =
+    String(raw.invoiceNumber || raw.invoice_number || '').trim().slice(0, 80) ||
+    (orderNumber ? `INV-${orderNumber}` : `INV-${id}`);
+
+  const doorNumber = String(raw.doorNumber ?? raw.door_number ?? '').trim();
+  const streetName = String(raw.streetName ?? raw.street_name ?? '').trim();
+  const townVillage = String(raw.townVillage ?? raw.town_village ?? '').trim();
+  const cityName = String(raw.cityName ?? raw.city_name ?? '').trim();
+  const deliveryState = String(raw.deliveryState ?? raw.delivery_state ?? '').trim();
+  const pincode = String(raw.pincode ?? '').trim();
+  const rawDeliveryAddress = String(raw.deliveryAddress ?? raw.delivery_address ?? '').trim();
+
+  const subtotal = Number(raw.subtotal ?? 0) || 0;
+  const itemsSubtotal = Number(raw.itemsSubtotal ?? raw.items_subtotal ?? 0) || 0;
+  const deliveryCharge = Math.max(0, Number(raw.deliveryCharge ?? raw.delivery_charge ?? 0) || 0);
+  const totalSavings = Math.max(0, Number(raw.totalSavings ?? raw.total_savings ?? 0) || 0);
+
+  return {
+    id,
+    orderNumber,
+    invoiceNumber,
+    createdAt: String(raw.createdAt || raw.created_at || new Date().toISOString()),
+    paidAt: raw.paidAt ? String(raw.paidAt) : raw.paid_at ? String(raw.paid_at) : null,
+    dispatchedAt: raw.dispatchedAt
+      ? String(raw.dispatchedAt)
+      : raw.dispatched_at
+        ? String(raw.dispatched_at)
+        : dispatchObj.dispatchedAt
+          ? String(dispatchObj.dispatchedAt)
+          : null,
+    orderStatus: String(raw.orderStatus || raw.order_status || '').trim(),
+    paymentStatus: String(raw.paymentStatus || raw.payment_status || 'Pending').trim(),
+    paymentMode: String(raw.paymentMode || raw.payment_mode || '').trim(),
+    customerName: String(raw.customerName || raw.customer_name || 'Customer').trim().slice(0, 120),
+    customerPhone: String(raw.customerPhone || raw.customer_phone || '').trim().slice(0, 40),
+    customerPhoneWa: String(raw.customerPhoneWa || raw.customer_phone_wa || '').trim().slice(0, 40),
+    customerEmail: String(raw.customerEmail || raw.customer_email || '').trim().slice(0, 120),
+    doorNumber: doorNumber.slice(0, 80),
+    streetName: streetName.slice(0, 120),
+    townVillage: townVillage.slice(0, 100),
+    cityName: cityName.slice(0, 100),
+    deliveryState: deliveryState.slice(0, 80),
+    pincode: pincode.slice(0, 16),
+    deliveryAddress: rawDeliveryAddress.slice(0, 320),
+    deliveryNotes: String(raw.deliveryNotes ?? raw.delivery_notes ?? '').trim().slice(0, 400),
+    totalUnits: Math.max(computedUnits, Math.round(Number(raw.totalUnits ?? raw.total_units ?? 0) || 0)),
+    subtotal: Math.max(0, subtotal),
+    itemsSubtotal: Math.max(0, itemsSubtotal),
+    deliveryCharge,
+    totalSavings,
+    bucketLabel: String(raw.bucketLabel || raw.assignedBucketName || defaultBucketLabel || '').trim().slice(0, 80),
+    courierName: String(dispatchObj.courierName || '').trim().slice(0, 100),
+    awbNumber: String(dispatchObj.awbNumber || '').trim().slice(0, 80),
+    trackingLink: sanitizeSafeHttpUrlForQr(dispatchObj.trackingLink),
+    customerCarePhone: String(dispatchObj.customerCarePhone || dispatchObj.customerCare || '').trim().slice(0, 40),
+    customerGstin: String(raw.customerGstin || raw.customer_gstin || '').trim().toUpperCase().slice(0, 30),
+    customerBusinessName: String(raw.customerBusinessName || raw.customer_business_name || '').trim().slice(0, 120),
+    customerBillingAddress: String(raw.customerBillingAddress || raw.customer_billing_address || '').trim().slice(0, 320),
+    sellerState: String(raw.sellerState || raw.seller_state || '').trim().slice(0, 80),
+    gstBreakdown:
+      raw.gstBreakdown && typeof raw.gstBreakdown === 'object'
+        ? (raw.gstBreakdown as GstOrderBreakdownResult)
+        : raw.gst_breakdown && typeof raw.gst_breakdown === 'object'
+          ? (raw.gst_breakdown as GstOrderBreakdownResult)
+          : null,
+    items,
+  };
+}
+
+function buildFulfillmentAddressLines(order: FulfillmentPdfOrder): { lines: string[]; cityStateLine: string } {
+  const streetLine = [order.doorNumber, order.streetName].filter(Boolean).join(', ');
+  const townLine = order.townVillage && order.townVillage.toLowerCase() !== order.cityName.toLowerCase()
+    ? order.townVillage
+    : '';
+  const cityStateParts = [order.cityName, order.deliveryState].filter(Boolean);
+  const cityStateLine = cityStateParts.join(', ');
+  const structured = [streetLine, townLine].filter(Boolean);
+  if (structured.length === 0 && !cityStateLine && order.deliveryAddress) {
+    return { lines: [order.deliveryAddress], cityStateLine: '' };
+  }
+  return { lines: structured, cityStateLine };
+}
+
+function formatFulfillmentShortDate(raw: string | null | undefined): string {
+  if (!raw) return '—';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+function registerBrandFontsOnDoc(doc: PDFKit.PDFDocument): {
+  fontRegular: string;
+  fontBold: string;
+  fontMono: string;
+  hasUnicodeRupee: boolean;
+} {
+  const regPath = resolveFirstExistingPath(PDF_REGULAR_FONT_CANDIDATES);
+  const boldPath = resolveFirstExistingPath(PDF_BOLD_FONT_CANDIDATES);
+  const monoPath = resolveFirstExistingPath(PDF_MONO_FONT_CANDIDATES);
+  if (regPath && boldPath) {
+    doc.registerFont('BrandRegular', regPath);
+    doc.registerFont('BrandBold', boldPath);
+    if (monoPath) {
+      doc.registerFont('BrandMono', monoPath);
+      return { fontRegular: 'BrandRegular', fontBold: 'BrandBold', fontMono: 'BrandMono', hasUnicodeRupee: true };
+    }
+    return { fontRegular: 'BrandRegular', fontBold: 'BrandBold', fontMono: 'BrandRegular', hasUnicodeRupee: true };
+  }
+  return { fontRegular: 'Helvetica', fontBold: 'Helvetica-Bold', fontMono: 'Courier', hasUnicodeRupee: false };
+}
+
+async function fetchProductImageForPdf(rawUrl: string): Promise<Buffer | null> {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+
+  let rawBuf: Buffer | null = null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    // Strictly confine local relative image reads to public/ or dist/
+    const cleanPathPart = trimmed.split(/[?#]/)[0] || '';
+    if (!cleanPathPart || cleanPathPart.includes('\0')) return null;
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(cleanPathPart);
+    } catch {
+      return null;
+    }
+    if (decodedPath.includes('\0')) return null;
+    const relPath = decodedPath.replace(/^\/+/, '');
+    if (!relPath) return null;
+    const candidateBases = [
+      path.resolve(__dirname, 'public'),
+      path.resolve(__dirname, 'dist'),
+    ];
+    for (const baseDir of candidateBases) {
+      const resolved = path.resolve(baseDir, relPath);
+      if (resolved !== baseDir && !resolved.startsWith(baseDir + path.sep)) {
+        return null;
+      }
+      try {
+        const stat = await fs.promises.stat(resolved);
+        if (!stat.isFile() || stat.size === 0 || stat.size > MAX_R2_IMAGE_BYTES) continue;
+        const buf = await fs.promises.readFile(resolved);
+        if (detectSafeImageMimeFromBuffer(buf)) {
+          rawBuf = buf;
+          break;
+        }
+      } catch {
+        // Try next static directory
+      }
+    }
+  } else {
+    const media = await fetchSafeSignatureMedia(trimmed);
+    if (media?.buffer) {
+      rawBuf = media.buffer;
+    }
+  }
+
+  if (!rawBuf || rawBuf.length === 0) return null;
+  try {
+    return await sharp(rawBuf, { limitInputPixels: 40_000_000 })
+      .rotate()
+      .resize(320, 400, { fit: 'inside', withoutEnlargement: true })
+      .flatten({ background: '#FFFFFF' })
+      .jpeg({ quality: 84 })
+      .toBuffer();
+  } catch {
+    return null;
+  }
+}
+
+async function loadProductImagesMap(orders: FulfillmentPdfOrder[]): Promise<Map<string, Buffer>> {
+  const uniqueUrls = Array.from(
+    new Set(
+      orders
+        .flatMap((o) => o.items.map((it) => String(it.imageUrl || '').trim()))
+        .filter(Boolean)
+    )
+  );
+  const out = new Map<string, Buffer>();
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < uniqueUrls.length; i += BATCH_SIZE) {
+    const batch = uniqueUrls.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (url) => ({ url, buf: await fetchProductImageForPdf(url) }))
+    );
+    for (const r of results) {
+      if (r.buf) out.set(r.url, r.buf);
+    }
+  }
+  return out;
+}
+
+async function renderPackingSlipPdfBuffer(
+  orders: FulfillmentPdfOrder[],
+  sellerProfile: SellerTaxProfile,
+  options: { bucketLabel?: string; includePicklist?: boolean } = {}
+): Promise<Buffer> {
+  const storeLogoBuffer = getStoreLogoBufferForPdf();
+  const [qrBuffers, productImageMap] = await Promise.all([
+    Promise.all(orders.map((o) => generateQrPngBuffer(o.orderNumber || o.id, 140))),
+    loadProductImagesMap(orders),
+  ]);
+
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margin: 0,
+        autoFirstPage: false,
+        info: {
+          Title:
+            orders.length === 1
+              ? `Packing Slip ${orders[0].orderNumber} — ${sellerProfile.tradeName || 'Neydhal Clothing'}`
+              : `Packing Slips (${orders.length} Orders) — ${sellerProfile.tradeName || 'Neydhal Clothing'}`,
+          Author: sellerProfile.legalName || 'Neydhal Clothing',
+          Subject: 'Order Packing Slip',
+        },
+      });
+
+      const chunks: Buffer[] = [];
+      doc.on('data', (chunk: Buffer) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', (err: Error) => reject(err));
+
+      const { fontRegular, fontBold, fontMono, hasUnicodeRupee } = registerBrandFontsOnDoc(doc);
+      const money = (amount: number): string => {
+        const formatted = formatInrTwoDecimals(Number(amount) || 0);
+        return hasUnicodeRupee ? `₹${formatted}` : `Rs. ${formatted}`;
+      };
+
+      const PLUM = '#431067';
+      const PLUM_LIGHT = '#F5EFFA';
+      const GOLD = '#C99B3B';
+      const AMBER_BG = '#FFFBEB';
+      const AMBER_BORDER = '#F59E0B';
+      const AMBER_TEXT = '#92400E';
+      const EMERALD = '#047857';
+      const EMERALD_BG = '#ECFDF5';
+      const INK = '#1C1917';
+      const MUTED = '#57534E';
+      const SUBTLE = '#78716C';
+      const BORDER = '#D6D3D1';
+      const CARD_BG = '#FAFAF9';
+
+      const pageMargin = 28;
+      const pageW = 595.28;
+      const pageH = 841.89;
+      const contentW = pageW - pageMargin * 2;
+      const contentBottom = pageH - 36;
+      const storeName = sellerProfile.tradeName || sellerProfile.legalName || 'Neydhal Clothing';
+      const generatedAtLabel = new Date().toLocaleString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      const drawBrandMark = (x: number, y: number, size: number) => {
+        if (!storeLogoBuffer) return;
+        const cx = x + size / 2;
+        const cy = y + size / 2;
+        doc.save();
+        doc.circle(cx, cy, size / 2).fillColor('#FFFFFF').fill();
+        doc.circle(cx, cy, size / 2).lineWidth(1).strokeColor(GOLD).stroke();
+        doc.restore();
+        doc.save();
+        doc.circle(cx, cy, size / 2 - 1).clip();
+        doc.image(storeLogoBuffer, x + 2, y + 2, { fit: [size - 4, size - 4], align: 'center', valign: 'center' });
+        doc.restore();
+      };
+
+      const drawCheckbox = (x: number, y: number, size = 10) => {
+        doc.save();
+        doc.roundedRect(x, y, size, size, 1.5).lineWidth(1).strokeColor(PLUM).fillColor('#FFFFFF').fillAndStroke();
+        doc.restore();
+      };
+
+      const drawFramedProductPhoto = (
+        imgBuf: Buffer | undefined,
+        x: number,
+        y: number,
+        w: number,
+        h: number
+      ) => {
+        doc.save();
+        doc.roundedRect(x, y, w, h, 3).fillColor('#FFFFFF').strokeColor(BORDER).lineWidth(0.75).fillAndStroke();
+        doc.restore();
+        if (imgBuf) {
+          try {
+            const pad = 2;
+            doc.save();
+            doc.roundedRect(x + 0.5, y + 0.5, w - 1, h - 1, 2.5).clip();
+            doc.image(imgBuf, x + pad, y + pad, {
+              fit: [w - pad * 2, h - pad * 2],
+              align: 'center',
+              valign: 'center',
+            });
+            doc.restore();
+            return;
+          } catch {
+            // Fall through to clean placeholder
+          }
+        }
+        doc.font(fontRegular).fontSize(w >= 70 ? 6.8 : 5.6).fillColor('#A8A29E').text(
+          'No Photo',
+          x + 2,
+          y + h / 2 - 4,
+          { width: w - 4, align: 'center' }
+        );
+      };
+
+      // Optional Page 1+: Cumulative Pick List across all orders
+      const shouldIncludePicklist = options.includePicklist !== false && orders.length > 1;
+      if (shouldIncludePicklist) {
+        interface PickRow {
+          sku: string;
+          title: string;
+          category: string;
+          size: string;
+          imageUrl: string;
+          totalQty: number;
+          breakdown: string[];
+        }
+        const aggMap = new Map<string, PickRow>();
+        let grandTotalUnits = 0;
+        for (const ord of orders) {
+          for (const it of ord.items) {
+            grandTotalUnits += it.quantity;
+            const key = `${it.sku.toLowerCase()}||${it.title.toLowerCase()}||${it.category}||${it.size.toLowerCase()}`;
+            const existing = aggMap.get(key);
+            if (existing) {
+              existing.totalQty += it.quantity;
+              if (!existing.imageUrl && it.imageUrl) existing.imageUrl = it.imageUrl;
+              existing.breakdown.push(`${ord.orderNumber} (×${it.quantity})`);
+            } else {
+              aggMap.set(key, {
+                sku: it.sku || '—',
+                title: it.title,
+                category: it.category === 'saree' ? 'Saree' : it.category === 'blouse' ? 'Blouse' : 'Product',
+                size: it.size || 'Standard',
+                imageUrl: it.imageUrl || '',
+                totalQty: it.quantity,
+                breakdown: [`${ord.orderNumber} (×${it.quantity})`],
+              });
+            }
+          }
+        }
+        const pickRows = Array.from(aggMap.values()).sort((a, b) => {
+          if (b.totalQty !== a.totalQty) return b.totalQty - a.totalQty;
+          return a.title.localeCompare(b.title);
+        });
+
+        const drawPicklistHeader = (isContinuation: boolean): number => {
+          doc.addPage({ size: 'A4', margin: 0 });
+          doc.save();
+          doc.rect(pageMargin, pageMargin, contentW, 4).fillColor(PLUM).fill();
+          doc.restore();
+
+          let y = pageMargin + 12;
+          drawBrandMark(pageMargin, y, 34);
+          const textX = storeLogoBuffer ? pageMargin + 44 : pageMargin;
+          doc.font(fontBold).fontSize(14).fillColor(PLUM).text(
+            isContinuation ? 'CUMULATIVE PICK LIST (CONTINUED)' : 'CUMULATIVE PACKING PICK LIST',
+            textX,
+            y,
+            { width: 320 }
+          );
+          doc.font(fontRegular).fontSize(8.2).fillColor(MUTED).text(
+            `${storeName} · Stage: To be packed${options.bucketLabel ? ` · ${options.bucketLabel}` : ''}`,
+            textX,
+            y + 18,
+            { width: 330 }
+          );
+          doc.font(fontBold).fontSize(8).fillColor(SUBTLE).text('GENERATED', pageMargin + contentW - 150, y + 2, {
+            width: 150,
+            align: 'right',
+          });
+          doc.font(fontRegular).fontSize(8).fillColor(INK).text(generatedAtLabel, pageMargin + contentW - 150, y + 13, {
+            width: 150,
+            align: 'right',
+          });
+          y += 42;
+
+          if (!isContinuation) {
+            doc.save();
+            doc.roundedRect(pageMargin, y, contentW, 34, 4).fillColor(PLUM_LIGHT).strokeColor('#DFCDEA').lineWidth(0.8).fillAndStroke();
+            doc.restore();
+            const kpiW = contentW / 3;
+            const kpis = [
+              { label: 'TOTAL ORDERS', value: String(orders.length) },
+              { label: 'UNIQUE ITEMS / SKUS', value: String(pickRows.length) },
+              { label: 'TOTAL UNITS TO PICK', value: String(grandTotalUnits) },
+            ];
+            kpis.forEach((k, idx) => {
+              const kx = pageMargin + idx * kpiW + 12;
+              doc.font(fontBold).fontSize(6.8).fillColor(SUBTLE).text(k.label, kx, y + 7, { width: kpiW - 20 });
+              doc.font(fontBold).fontSize(12.5).fillColor(PLUM).text(k.value, kx, y + 16, { width: kpiW - 20 });
+            });
+            y += 42;
+          }
+
+          // Table header
+          const hdrH = 21;
+          doc.save();
+          doc.rect(pageMargin, y, contentW, hdrH).fillColor(PLUM).fill();
+          doc.restore();
+          doc.font(fontBold).fontSize(7.2).fillColor('#FFFFFF');
+          doc.text('CHK', pageMargin, y + 6.5, { width: 24, align: 'center' });
+          doc.text('#', pageMargin + 24, y + 6.5, { width: 20, align: 'center' });
+          doc.text('IMAGE', pageMargin + 46, y + 6.5, { width: 56, align: 'center' });
+          doc.text('SKU', pageMargin + 106, y + 6.5, { width: 68 });
+          doc.text('PRODUCT & VARIANT', pageMargin + 178, y + 6.5, { width: 152 });
+          doc.text('ORDERS BREAKDOWN', pageMargin + 334, y + 6.5, { width: 150 });
+          doc.text('QTY', pageMargin + 488, y + 6.5, { width: 51, align: 'center' });
+          return y + hdrH;
+        };
+
+        let y = drawPicklistHeader(false);
+        pickRows.forEach((row, idx) => {
+          const ordersText = row.breakdown.join(', ');
+          const titleText = `${row.title}\n${row.category} · ${row.size}`;
+          doc.font(fontRegular).fontSize(7.2);
+          const hTitle = doc.heightOfString(titleText, { width: 152 });
+          const hOrders = doc.heightOfString(ordersText, { width: 150 });
+          const rowH = Math.max(68, Math.ceil(Math.max(hTitle, hOrders)) + 14);
+
+          if (y + rowH > contentBottom - 18) {
+            doc.font(fontRegular).fontSize(6.8).fillColor(SUBTLE).text(
+              'Continued on next page… Individual order packing slips follow after the pick list.',
+              pageMargin,
+              pageH - 24,
+              { width: contentW, align: 'center' }
+            );
+            y = drawPicklistHeader(true);
+          }
+
+          if (idx % 2 === 1) {
+            doc.save();
+            doc.rect(pageMargin, y, contentW, rowH).fillColor(CARD_BG).fill();
+            doc.restore();
+          }
+          doc.save();
+          doc.moveTo(pageMargin, y + rowH).lineTo(pageMargin + contentW, y + rowH).lineWidth(0.5).strokeColor(BORDER).stroke();
+          doc.restore();
+
+          drawCheckbox(pageMargin + 7, y + (rowH - 10) / 2, 10);
+          doc.font(fontRegular).fontSize(7.5).fillColor(MUTED).text(String(idx + 1), pageMargin + 24, y + (rowH - 9) / 2, { width: 20, align: 'center' });
+          drawFramedProductPhoto(
+            row.imageUrl ? productImageMap.get(row.imageUrl) : undefined,
+            pageMargin + 49,
+            y + (rowH - 60) / 2,
+            50,
+            60
+          );
+          doc.font(fontMono).fontSize(7.1).fillColor(INK).text(row.sku, pageMargin + 106, y + 10, { width: 68 });
+          doc.font(fontBold).fontSize(8.2).fillColor(INK).text(row.title, pageMargin + 178, y + 9, { width: 152 });
+          doc.font(fontRegular).fontSize(7.1).fillColor(SUBTLE).text(`${row.category} · ${row.size}`, pageMargin + 178, doc.y + 2, { width: 152 });
+          doc.font(fontRegular).fontSize(7.1).fillColor(MUTED).text(ordersText, pageMargin + 334, y + 10, { width: 150 });
+
+          doc.save();
+          doc.roundedRect(pageMargin + 494.5, y + (rowH - 20) / 2, 38, 20, 3).fillColor(PLUM_LIGHT).strokeColor(PLUM).lineWidth(0.8).fillAndStroke();
+          doc.restore();
+          doc.font(fontBold).fontSize(10.5).fillColor(PLUM).text(String(row.totalQty), pageMargin + 494.5, y + (rowH - 20) / 2 + 4, {
+            width: 38,
+            align: 'center',
+          });
+          y += rowH;
+        });
+
+        doc.font(fontRegular).fontSize(7).fillColor(SUBTLE).text(
+          `Individual order packing slips (${orders.length}) start on the next page · ${storeName}`,
+          pageMargin,
+          pageH - 24,
+          { width: contentW, align: 'center' }
+        );
+      }
+
+      // Per-order A4 Packing Slips
+      orders.forEach((order, orderIdx) => {
+        const qrBuf = qrBuffers[orderIdx];
+        const addr = buildFulfillmentAddressLines(order);
+        const totalUnits = order.totalUnits || order.items.reduce((s, it) => s + it.quantity, 0);
+        const isPaid = String(order.paymentStatus || '').toLowerCase() === 'paid';
+        const phoneLine = [order.customerPhoneWa || order.customerPhone].filter(Boolean).join('');
+
+        const drawOrderSlipHeader = (isContinuation: boolean): number => {
+          doc.addPage({ size: 'A4', margin: 0 });
+          // Top plum accent bar
+          doc.save();
+          doc.rect(pageMargin, pageMargin, contentW, 4).fillColor(PLUM).fill();
+          doc.restore();
+
+          let y = pageMargin + 12;
+          drawBrandMark(pageMargin, y, 36);
+          const brandX = storeLogoBuffer ? pageMargin + 46 : pageMargin;
+          doc.font(fontBold).fontSize(13.5).fillColor(PLUM).text(storeName.toUpperCase(), brandX, y + 1, { width: 250 });
+          doc.font(fontBold).fontSize(7.6).fillColor(GOLD).text(
+            isContinuation ? 'PACKING SLIP · ITEMS CONTINUED' : 'PACKING SLIP · TO BE PACKED',
+            brandX,
+            y + 18,
+            { width: 250 }
+          );
+          doc.font(fontRegular).fontSize(7.1).fillColor(SUBTLE).text(
+            `Order Date: ${formatFulfillmentShortDate(order.createdAt)}  ·  Slip ${orderIdx + 1} of ${orders.length}`,
+            brandX,
+            y + 29,
+            { width: 250 }
+          );
+
+          // Right-side Order # + QR
+          const qrSize = qrBuf ? 44 : 0;
+          const qrX = pageMargin + contentW - qrSize;
+          if (qrBuf) {
+            doc.image(qrBuf, qrX, y - 2, { width: qrSize, height: qrSize });
+          }
+          const metaRightW = 195;
+          const metaRightX = qrX - metaRightW - (qrBuf ? 10 : 0);
+          doc.font(fontBold).fontSize(6.8).fillColor(SUBTLE).text('ORDER NUMBER', metaRightX, y + 1, {
+            width: metaRightW,
+            align: 'right',
+          });
+          doc.font(fontBold).fontSize(14).fillColor(INK).text(order.orderNumber || order.id, metaRightX, y + 10, {
+            width: metaRightW,
+            align: 'right',
+          });
+          doc.font(fontMono).fontSize(7.2).fillColor(MUTED).text(`Inv: ${order.invoiceNumber}`, metaRightX, y + 28, {
+            width: metaRightW,
+            align: 'right',
+          });
+
+          y += 50;
+          doc.save();
+          doc.moveTo(pageMargin, y).lineTo(pageMargin + contentW, y).lineWidth(0.8).strokeColor(BORDER).stroke();
+          doc.restore();
+          y += 10;
+
+          if (!isContinuation) {
+            // 2-column Customer & Order Info card
+            const leftColW = contentW * 0.57;
+            const rightColW = contentW - leftColW - 10;
+            const rightX = pageMargin + leftColW + 10;
+
+            const shipLines = [
+              ...addr.lines,
+              [addr.cityStateLine, order.pincode ? `PIN: ${order.pincode}` : ''].filter(Boolean).join(' — '),
+            ].filter(Boolean);
+            const metaRowCount = 3 + (order.bucketLabel ? 1 : 0);
+            const rightMinH = 44 + metaRowCount * 12.5 + 10;
+            doc.font(fontRegular).fontSize(8.2);
+            const shipBlockH = doc.heightOfString(shipLines.join('\n') || 'Address not provided', { width: leftColW - 22 });
+            const cardH = Math.max(92, Math.ceil(shipBlockH) + 54, Math.ceil(rightMinH));
+
+            doc.save();
+            doc.roundedRect(pageMargin, y, leftColW, cardH, 4).fillColor(CARD_BG).strokeColor(BORDER).lineWidth(0.8).fillAndStroke();
+            doc.roundedRect(rightX, y, rightColW, cardH, 4).fillColor(CARD_BG).strokeColor(BORDER).lineWidth(0.8).fillAndStroke();
+            doc.restore();
+
+            // Left: Deliver To
+            doc.font(fontBold).fontSize(7).fillColor(PLUM).text('SHIP TO / CUSTOMER DETAILS', pageMargin + 11, y + 8, { width: leftColW - 22 });
+            doc.font(fontBold).fontSize(10.5).fillColor(INK).text(order.customerName, pageMargin + 11, y + 19, { width: leftColW - 22 });
+            let ly = doc.y + 2;
+            doc.font(fontRegular).fontSize(8.2).fillColor(MUTED).text(shipLines.join('\n') || 'Address not provided', pageMargin + 11, ly, { width: leftColW - 22 });
+            ly = doc.y + 4;
+            const contactText = [
+              phoneLine ? `Phone / WA: ${phoneLine}` : '',
+              order.customerEmail ? `Email: ${order.customerEmail}` : '',
+            ].filter(Boolean).join('   ');
+            if (contactText) {
+              doc.font(fontBold).fontSize(7.6).fillColor(INK).text(contactText, pageMargin + 11, ly, { width: leftColW - 22 });
+            }
+
+            // Right: Order Summary
+            doc.font(fontBold).fontSize(7).fillColor(PLUM).text('ORDER SUMMARY', rightX + 11, y + 8, { width: rightColW - 22 });
+            // Payment pill
+            doc.save();
+            doc.roundedRect(rightX + 11, y + 20, 78, 16, 3)
+              .fillColor(isPaid ? EMERALD_BG : AMBER_BG)
+              .strokeColor(isPaid ? EMERALD : AMBER_BORDER)
+              .lineWidth(0.7)
+              .fillAndStroke();
+            doc.restore();
+            doc.font(fontBold).fontSize(7.4).fillColor(isPaid ? EMERALD : AMBER_TEXT).text(
+              isPaid ? 'PAID · PREPAID' : (order.paymentStatus || 'PENDING').toUpperCase(),
+              rightX + 11,
+              y + 24.5,
+              { width: 78, align: 'center' }
+            );
+            doc.font(fontBold).fontSize(10).fillColor(PLUM).text(`${totalUnits} ${totalUnits === 1 ? 'Unit' : 'Units'}`, rightX + 96, y + 22, {
+              width: rightColW - 107,
+              align: 'right',
+            });
+
+            const metaRows: Array<[string, string]> = [
+              ['Payment Mode', order.paymentMode || 'Online / Prepaid'],
+              ['Order Value', money(order.subtotal)],
+              ['Stage', 'To be packed'],
+            ];
+            if (order.bucketLabel) metaRows.push(['Bucket', order.bucketLabel]);
+            let my = y + 43;
+            metaRows.forEach(([k, v]) => {
+              doc.font(fontRegular).fontSize(7.4).fillColor(SUBTLE).text(k, rightX + 11, my, { width: 78 });
+              doc.font(fontBold).fontSize(7.6).fillColor(INK).text(v, rightX + 88, my, { width: rightColW - 99, align: 'right' });
+              my += 12.5;
+            });
+
+            y += cardH + 10;
+
+            // Delivery notes highlight box
+            if (order.deliveryNotes) {
+              doc.font(fontRegular).fontSize(8);
+              const noteH = Math.max(30, Math.ceil(doc.heightOfString(order.deliveryNotes, { width: contentW - 26 })) + 20);
+              doc.save();
+              doc.roundedRect(pageMargin, y, contentW, noteH, 4).fillColor(AMBER_BG).strokeColor(AMBER_BORDER).lineWidth(0.9).fillAndStroke();
+              doc.restore();
+              doc.font(fontBold).fontSize(7).fillColor(AMBER_TEXT).text('DELIVERY NOTES / SPECIAL INSTRUCTIONS', pageMargin + 12, y + 6, { width: contentW - 24 });
+              doc.font(fontBold).fontSize(8.2).fillColor(INK).text(order.deliveryNotes, pageMargin + 12, y + 16, { width: contentW - 24 });
+              y += noteH + 10;
+            }
+          }
+
+          // Items table header
+          const hdrH = 22;
+          doc.save();
+          doc.rect(pageMargin, y, contentW, hdrH).fillColor(PLUM).fill();
+          doc.restore();
+          doc.font(fontBold).fontSize(7.3).fillColor('#FFFFFF');
+          doc.text('PACK', pageMargin, y + 7, { width: 32, align: 'center' });
+          doc.text('IMAGE', pageMargin + 34, y + 7, { width: 88, align: 'center' });
+          doc.text('PRODUCT / SKU', pageMargin + 128, y + 7, { width: 236 });
+          doc.text('SIZE / VARIANT', pageMargin + 368, y + 7, { width: 98 });
+          doc.text('QTY', pageMargin + 470, y + 7, { width: 69, align: 'center' });
+          return y + hdrH;
+        };
+
+        let y = drawOrderSlipHeader(false);
+
+        const itemsToRender = order.items.length > 0 ? order.items : [];
+        itemsToRender.forEach((item, idx) => {
+          doc.font(fontBold).fontSize(9.5);
+          const titleH = doc.heightOfString(item.title, { width: 236 });
+          const rowH = Math.max(112, Math.ceil(titleH) + 42);
+
+          if (y + rowH > contentBottom - 16) {
+            doc.font(fontRegular).fontSize(7).fillColor(SUBTLE).text(
+              `Order ${order.orderNumber} — Continued on next page…`,
+              pageMargin,
+              pageH - 24,
+              { width: contentW, align: 'center' }
+            );
+            y = drawOrderSlipHeader(true);
+          }
+
+          if (idx % 2 === 1) {
+            doc.save();
+            doc.rect(pageMargin, y, contentW, rowH).fillColor(CARD_BG).fill();
+            doc.restore();
+          }
+          doc.save();
+          doc.moveTo(pageMargin, y + rowH).lineTo(pageMargin + contentW, y + rowH).lineWidth(0.6).strokeColor(BORDER).stroke();
+          doc.restore();
+
+          drawCheckbox(pageMargin + 10, y + (rowH - 12) / 2 - 7, 12);
+          doc.font(fontRegular).fontSize(7.2).fillColor(MUTED).text(`#${idx + 1}`, pageMargin, y + (rowH - 12) / 2 + 10, { width: 32, align: 'center' });
+
+          drawFramedProductPhoto(
+            item.imageUrl ? productImageMap.get(item.imageUrl) : undefined,
+            pageMargin + 38,
+            y + (rowH - 100) / 2,
+            80,
+            100
+          );
+
+          doc.font(fontBold).fontSize(9.5).fillColor(INK).text(item.title, pageMargin + 128, y + 12, { width: 236 });
+          let detailY = doc.y + 4;
+          doc.font(fontMono).fontSize(7.8).fillColor(PLUM).text(`SKU: ${item.sku || '—'}`, pageMargin + 128, detailY, { width: 236 });
+          detailY = doc.y + 3;
+          const catLabel = item.category === 'saree' ? 'Saree' : item.category === 'blouse' ? 'Blouse' : 'Apparel';
+          doc.font(fontRegular).fontSize(7.4).fillColor(SUBTLE).text(catLabel, pageMargin + 128, detailY, { width: 236 });
+
+          doc.font(fontBold).fontSize(8.4).fillColor(MUTED).text(item.variant || item.size || 'Standard', pageMargin + 368, y + 12, { width: 98 });
+
+          // Bold quantity box for packer clarity
+          doc.save();
+          doc.roundedRect(pageMargin + 482.5, y + (rowH - 26) / 2, 44, 26, 4).fillColor(PLUM_LIGHT).strokeColor(PLUM).lineWidth(1).fillAndStroke();
+          doc.restore();
+          doc.font(fontBold).fontSize(13).fillColor(PLUM).text(String(item.quantity), pageMargin + 482.5, y + (rowH - 26) / 2 + 5.5, {
+            width: 44,
+            align: 'center',
+          });
+
+          y += rowH;
+        });
+
+        // Move totals + sign-off to a continuation page if there isn't enough vertical space left
+        if (y + 104 > contentBottom) {
+          doc.font(fontRegular).fontSize(7).fillColor(SUBTLE).text(
+            `Order ${order.orderNumber} — Sign-off continues on next page…`,
+            pageMargin,
+            pageH - 24,
+            { width: contentW, align: 'center' }
+          );
+          y = drawOrderSlipHeader(true) + 4;
+        } else {
+          y += 8;
+        }
+
+        // Total Units Strip
+        doc.save();
+        doc.roundedRect(pageMargin, y, contentW, 28, 4).fillColor(PLUM_LIGHT).strokeColor(PLUM).lineWidth(0.9).fillAndStroke();
+        doc.restore();
+        doc.font(fontBold).fontSize(8.5).fillColor(PLUM).text(
+          `TOTAL LINE ITEMS: ${itemsToRender.length}`,
+          pageMargin + 14,
+          y + 9,
+          { width: 200 }
+        );
+        doc.font(fontBold).fontSize(10.5).fillColor(PLUM).text(
+          `TOTAL UNITS TO PACK: ${totalUnits}`,
+          pageMargin + contentW - 220,
+          y + 8,
+          { width: 206, align: 'right' }
+        );
+
+        // Packing Verification / Sign-off box anchored near bottom
+        const signY = Math.max(y + 38, contentBottom - 80);
+        const boxW = (contentW - 16) / 3;
+        const signBoxes = [
+          { title: 'PICKED BY (NAME & SIGN)', hint: 'Items matched against SKU' },
+          { title: 'PACKED & QC CHECKED BY', hint: 'No defects · Correct size/color' },
+          { title: 'PARCEL SEALED / BOX COUNT', hint: 'Box: ____ of ____   Time: ______' },
+        ];
+        signBoxes.forEach((box, i) => {
+          const bx = pageMargin + i * (boxW + 8);
+          doc.save();
+          doc.roundedRect(bx, signY, boxW, 56, 4).fillColor('#FFFFFF').strokeColor(BORDER).lineWidth(0.8).fillAndStroke();
+          doc.restore();
+          doc.font(fontBold).fontSize(6.6).fillColor(PLUM).text(box.title, bx + 9, signY + 7, { width: boxW - 18 });
+          doc.save();
+          doc.moveTo(bx + 9, signY + 36).lineTo(bx + boxW - 9, signY + 36).lineWidth(0.6).dash(2, { space: 2 }).strokeColor('#A8A29E').stroke();
+          doc.undash();
+          doc.restore();
+          doc.font(fontRegular).fontSize(6.5).fillColor(SUBTLE).text(box.hint, bx + 9, signY + 41, { width: boxW - 18 });
+        });
+
+        doc.font(fontRegular).fontSize(6.8).fillColor(SUBTLE).text(
+          `Internal Packing Slip · ${storeName} · Printed ${generatedAtLabel} · Slip ${orderIdx + 1} of ${orders.length}`,
+          pageMargin,
+          pageH - 22,
+          { width: contentW, align: 'center' }
+        );
+      });
+
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function formatThermalDateDDMMYYYY(raw: string | null | undefined): string {
+  const d = raw ? new Date(raw) : new Date();
+  if (Number.isNaN(d.getTime())) return '—';
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(d.getFullYear());
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function buildOrderGstBreakdownForThermal(
+  order: FulfillmentPdfOrder,
+  sellerProfile: SellerTaxProfile
+): GstOrderBreakdownResult {
+  if (
+    order.gstBreakdown &&
+    Array.isArray(order.gstBreakdown.items) &&
+    order.gstBreakdown.totals
+  ) {
+    return order.gstBreakdown;
+  }
+  const sellerState = sellerProfile.state || order.sellerState || SELLER_DEFAULT_STATE;
+  const shippingState = order.deliveryState || sellerState;
+  const deliveryCharge = Math.max(0, Number(order.deliveryCharge) || 0);
+  const calcItems = order.items.map((it) => {
+    const unitInc = it.quantity > 0 ? Number((it.lineTotal / it.quantity).toFixed(2)) : it.lineTotal;
+    return {
+      sku: it.sku,
+      title: it.title,
+      category: it.category || 'saree',
+      size: it.size || 'Standard',
+      quantity: it.quantity,
+      inclusiveUnitPrice: unitInc,
+      originalInclusiveUnitPrice: unitInc,
+    };
+  });
+  return calculateGstOrderBreakdown({
+    items: calcItems,
+    deliveryCharge,
+    shippingState,
+    sellerState,
+    customerGstin: order.customerGstin || undefined,
+    customerBusinessName: order.customerBusinessName || undefined,
+    customerBillingAddress: order.customerBillingAddress || undefined,
+    gstCategories: latestKnownGstCategories,
+  });
+}
+
+const DEFAULT_PUBLIC_WEBSITE_URL = 'https://www.neydhalclothing.in';
+const DEFAULT_PUBLIC_WEBSITE_LABEL = 'www.neydhalclothing.in';
+
+function extractSocialHandleDisplay(platform: string, rawUrl: string, fallbackDigits = ''): string {
+  const clean = String(rawUrl || '').trim();
+  if (platform === 'website') {
+    return clean
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/+$/, '')
+      .slice(0, 32) || DEFAULT_PUBLIC_WEBSITE_LABEL;
+  }
+  if (platform === 'whatsapp') {
+    const digits = fallbackDigits || normalizeWhatsAppHandleDigits(clean);
+    if (!digits) return 'WhatsApp';
+    if (digits.length === 12 && digits.startsWith('91')) {
+      return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
+    }
+    if (digits.length === 10) {
+      return `+91 ${digits.slice(0, 5)} ${digits.slice(5)}`;
+    }
+    return `+${digits}`;
+  }
+  try {
+    const u = new URL(clean);
+    const segs = u.pathname.split('/').filter(Boolean);
+    if (platform === 'instagram') {
+      return segs[0] ? `@${segs[0].replace(/^@/, '').slice(0, 18)}` : 'Instagram';
+    }
+    if (platform === 'youtube') {
+      const s = segs[0] || '';
+      if (s.startsWith('@')) return s.slice(0, 18);
+      if (s === 'channel' || s === 'c' || s === 'user') {
+        return (segs[1] ? `/${segs[1]}` : 'YouTube').slice(0, 18);
+      }
+      return (s ? `@${s}` : 'YouTube').slice(0, 18);
+    }
+    if (platform === 'facebook') {
+      if (segs[0] === 'profile.php') return 'Facebook';
+      return segs[0] ? `/${segs[0].slice(0, 17)}` : 'Facebook';
+    }
+    return segs[0] ? segs[0].slice(0, 18) : platform;
+  } catch {
+    return platform;
+  }
+}
+
+function buildReturnPolicySummaryForThermal(policies?: Partial<StorePolicies> | null): string {
+  const defaultCompact =
+    'Returns/exchanges accepted only for damaged, defective or wrong items reported within 48 hrs of delivery with a continuous, unedited 360° unboxing video of the sealed parcel & defect. Cut/detached blouse pieces, falls/pico, altered, washed or worn items are non-returnable.';
+  const raw = String(policies?.returnAndRefund || '').trim();
+  if (!raw || raw === String(DEFAULT_STORE_POLICIES.returnAndRefund || '').trim()) {
+    return defaultCompact;
+  }
+  const plain = raw
+    .replace(/^#{1,6}\s+.*$/gm, ' ')
+    .replace(/^\s*[-*•]\s*/gm, '')
+    .replace(/[*_`~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return defaultCompact;
+  if (plain.length <= 265) return plain;
+  const cut = plain.slice(0, 262);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${(lastSpace > 180 ? cut.slice(0, lastSpace) : cut).replace(/[,;:.\s]+$/, '')}...`;
+}
+
+async function renderDeliveryLabel4x6PdfBuffer(
+  orders: FulfillmentPdfOrder[],
+  sellerProfile: SellerTaxProfile,
+  options: {
+    includeDispatch?: boolean;
+    socialLinks?: Partial<StoreSocialLinks> | null;
+    storePolicies?: Partial<StorePolicies> | null;
+    websiteUrl?: string;
+  } = {}
+): Promise<Buffer> {
+  const storeLogoBuffer = getStoreLogoBufferForPdf();
+  const sigImgBuffer = await fetchSafeSignatureBufferForPdf(sellerProfile.signatureImageUrl);
+
+  const safeWebsiteUrl =
+    sanitizeSocialUrl(options.websiteUrl) || DEFAULT_PUBLIC_WEBSITE_URL;
+  const websiteLabel = extractSocialHandleDisplay('website', safeWebsiteUrl);
+  const socialRaw = options.socialLinks || {};
+  const waDigits =
+    normalizeWhatsAppHandleDigits(socialRaw.whatsapp) ||
+    normalizeWhatsAppHandleDigits(sellerProfile.phone);
+
+  interface PromoQrEntry {
+    platform: string;
+    label: string;
+    handle: string;
+    url: string;
+    buffer: Buffer | null;
+  }
+
+  const promoCandidates: Array<Omit<PromoQrEntry, 'buffer'>> = [
+    {
+      platform: 'website',
+      label: 'Website',
+      handle: websiteLabel.replace(/^www\./i, ''),
+      url: safeWebsiteUrl,
+    },
+  ];
+  const igUrl = sanitizeSocialUrl(socialRaw.instagram);
+  if (igUrl) {
+    promoCandidates.push({
+      platform: 'instagram',
+      label: 'Instagram',
+      handle: extractSocialHandleDisplay('instagram', igUrl),
+      url: igUrl,
+    });
+  }
+  const fbUrl = sanitizeSocialUrl(socialRaw.facebook);
+  if (fbUrl) {
+    promoCandidates.push({
+      platform: 'facebook',
+      label: 'Facebook',
+      handle: extractSocialHandleDisplay('facebook', fbUrl),
+      url: fbUrl,
+    });
+  }
+  const ytUrl = sanitizeSocialUrl(socialRaw.youtube);
+  if (ytUrl) {
+    promoCandidates.push({
+      platform: 'youtube',
+      label: 'YouTube',
+      handle: extractSocialHandleDisplay('youtube', ytUrl),
+      url: ytUrl,
+    });
+  }
+  if (waDigits && waDigits.length >= 10) {
+    promoCandidates.push({
+      platform: 'whatsapp',
+      label: 'WhatsApp',
+      handle: extractSocialHandleDisplay('whatsapp', '', waDigits),
+      url: `https://wa.me/${waDigits}`,
+    });
+  }
+
+  const [qrBuffers, promoQrBuffers] = await Promise.all([
+    Promise.all(
+      orders.map((o) => {
+        const hasTracking = Boolean(o.trackingLink);
+        const hasAwb = Boolean(o.awbNumber);
+        if (!hasTracking && !hasAwb) return Promise.resolve<Buffer | null>(null);
+        const payload = hasTracking
+          ? o.trackingLink
+          : `${o.courierName ? `${o.courierName}: ` : ''}${o.awbNumber}`;
+        return generateQrPngBuffer(payload, 140);
+      })
+    ),
+    Promise.all(promoCandidates.map((entry) => generateQrPngBuffer(entry.url, 180))),
+  ]);
+
+  const promoQrs: PromoQrEntry[] = promoCandidates
+    .map((entry, idx) => ({ ...entry, buffer: promoQrBuffers[idx] }))
+    .filter((entry) => Boolean(entry.buffer));
+  const returnPolicyText = buildReturnPolicySummaryForThermal(options.storePolicies);
+  const supportContactParts = [
+    sellerProfile.phone ? `Ph/WA: ${sellerProfile.phone}` : '',
+    sellerProfile.email || '',
+  ].filter(Boolean);
+  const fullPolicyUrlLabel = `${websiteLabel}/policies.html?tab=returns`;
+
+  return new Promise((resolve, reject) => {
+    try {
+      // Exact 4x6 inch thermal sticker size: 4 * 72 = 288pt, 6 * 72 = 432pt
+      const PAGE_W = 288;
+      const PAGE_H = 432;
+      const OUTER_M = 8;
+      const OUTER_W = PAGE_W - OUTER_M * 2; // 272pt
+      const OUTER_H = PAGE_H - OUTER_M * 2; // 416pt
+      const PAD_X = 6;
+      const X0 = OUTER_M + PAD_X; // 14pt
+      const CW = OUTER_W - PAD_X * 2; // 260pt
+      const FOOTER_RESERVE = 18;
+      const MAX_CONTENT_Y = OUTER_M + OUTER_H - FOOTER_RESERVE; // 406pt
+
+      const doc = new PDFDocument({
+        size: [PAGE_W, PAGE_H],
+        margin: 0,
+        autoFirstPage: false,
+        info: {
+          Title:
+            orders.length === 1
+              ? `Tax Invoice 4x6 ${orders[0].invoiceNumber || orders[0].orderNumber} — ${sellerProfile.tradeName || 'Neydhal Clothing'}`
+              : `Tax Invoices 4x6 (${orders.length} Orders) — ${sellerProfile.tradeName || 'Neydhal Clothing'}`,
+          Author: sellerProfile.legalName || 'Neydhal Clothing',
+          Subject: '4x6 Thermal Printer Tax Invoice',
+        },
+      });
+
+      const chunks: Buffer[] = [];
+      doc.on('data', (chunk: Buffer) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', (err: Error) => reject(err));
+
+      const { fontRegular, fontBold, fontMono, hasUnicodeRupee } = registerBrandFontsOnDoc(doc);
+      // Pure thermal-friendly crisp black & white palette
+      const INK = '#000000';
+      const MUTED = '#262626';
+      const SUBTLE = '#4B5563';
+      const LINE = '#111827';
+      const TH_BG = '#F3F4F6';
+
+      const legalName = sellerProfile.legalName || sellerProfile.tradeName || 'Neydhal Clothing';
+      const sellerAddr = String(sellerProfile.address || 'Tamil Nadu, India')
+        .replace(/\s*\n\s*/g, ', ')
+        .trim();
+      const shipFromAddr = String(sellerProfile.shipFromAddress || sellerProfile.address || 'Tamil Nadu, India')
+        .replace(/\s*\n\s*/g, ', ')
+        .trim();
+      const fmt2 = (val: unknown): string => formatInrTwoDecimals(Number(val) || 0);
+      const money = (val: unknown): string =>
+        hasUnicodeRupee ? `₹${fmt2(val)}` : `Rs.${fmt2(val)}`;
+
+      orders.forEach((order, orderIdx) => {
+        const gst = buildOrderGstBreakdownForThermal(order, sellerProfile);
+        const isIntra = gst.supplyType === 'intra_state';
+        const cleanCustomerGstin = String(order.customerGstin || gst.customerGstin || '')
+          .trim()
+          .toUpperCase();
+        const isB2B = Boolean(cleanCustomerGstin);
+        const invoiceNo =
+          String(order.invoiceNumber || '').trim() ||
+          (order.orderNumber ? `INV-${order.orderNumber}` : `INV-${order.id}`);
+        const invoiceDateStr = formatThermalDateDDMMYYYY(order.paidAt || order.createdAt);
+        const isPaid = String(order.paymentStatus || '').toLowerCase() === 'paid';
+        const paymentMethodLabel = isPaid
+          ? 'Pre-Paid'
+          : order.paymentMode || order.paymentStatus || 'Pending';
+
+        const sellerState = sellerProfile.state || gst.sellerState || SELLER_DEFAULT_STATE;
+        const sellerStateCode =
+          sellerProfile.stateCode || getIndianStateGstCode(sellerState, sellerProfile.gstin);
+        const shippingStateDisplay =
+          String(order.deliveryState || '').trim() ||
+          String(gst.shippingState || '').trim() ||
+          sellerState;
+        const shippingStateCode = gst.shippingStateCode || getIndianStateGstCode(shippingStateDisplay);
+        const buyerStateCode = cleanCustomerGstin ? cleanCustomerGstin.slice(0, 2) : shippingStateCode;
+
+        const addr = buildFulfillmentAddressLines(order);
+        const delAddrLine = [...addr.lines, addr.cityStateLine].filter(Boolean).join(', ');
+        const custPhone = order.customerPhoneWa || order.customerPhone || '';
+        const qrBuf = qrBuffers[orderIdx];
+        const hasDispatchData = Boolean(order.courierName || order.awbNumber);
+        const showDispatchInfo = Boolean(options.includeDispatch) || hasDispatchData;
+
+        // Build active table rows matching the A4 Tax Invoice exactly
+        const rawGstItems = Array.isArray(gst.items) ? gst.items : [];
+        const shipLine = (() => {
+          if (gst.shipping && Number(gst.shipping.totalInclusive) > 0) {
+            const rawHsn = String(gst.shipping.hsnCode || '').trim();
+            if (rawHsn && rawHsn !== '9968') return gst.shipping;
+            const withHsn = rawGstItems.filter((l) => String(l.hsnCode || '').trim().length > 0);
+            if (withHsn.length === 0) return gst.shipping;
+            let best = withHsn[0];
+            for (let i = 1; i < withHsn.length; i += 1) {
+              const c = withHsn[i];
+              if ((Number(c.gstRate) || 0) > (Number(best.gstRate) || 0)) best = c;
+            }
+            return { ...gst.shipping, hsnCode: String(best.hsnCode).trim() || '5007' };
+          }
+          return null;
+        })();
+
+        const tableRows: GstBreakdownLine[] = [
+          ...rawGstItems,
+          ...(shipLine
+            ? [shipLine]
+            : [
+                {
+                  lineType: 'shipping' as const,
+                  title: 'Shipping Charges',
+                  sku: '',
+                  size: '',
+                  gstCategoryId: '',
+                  gstCategoryName: '',
+                  hsnCode: '',
+                  quantity: 1,
+                  inclusiveUnitPrice: 0,
+                  totalInclusive: 0,
+                  taxableValue: 0,
+                  gstRate: 0,
+                  cgst: 0,
+                  sgst: 0,
+                  igst: 0,
+                  totalTax: 0,
+                  ruleApplied: '',
+                },
+              ]),
+        ];
+
+        const totals = gst.totals || {
+          itemsInclusive: order.subtotal,
+          deliveryInclusive: order.deliveryCharge,
+          grandTotal: order.subtotal,
+          taxableTotal: 0,
+          cgstTotal: 0,
+          sgstTotal: 0,
+          igstTotal: 0,
+          totalGst: 0,
+          discountSavingsTotal: order.totalSavings || 0,
+        };
+        const totalSavingsAmt = Math.max(0, Number(totals.discountSavingsTotal || order.totalSavings || 0));
+        const totalItemUnits = rawGstItems.reduce((acc, l) => acc + Math.max(1, Number(l.quantity) || 1), 0);
+
+        // Column definitions summing to EXACTLY CW = 260pt
+        type ColKey = 'desc' | 'qty' | 'rate' | 'taxable' | 'cgst' | 'sgst' | 'igst' | 'total';
+        const cols: Array<{ key: ColKey; label: string; w: number; align: 'left' | 'center' | 'right' }> = isIntra
+          ? [
+              { key: 'desc', label: 'Description', w: 92, align: 'left' },
+              { key: 'qty', label: 'Qty', w: 18, align: 'center' },
+              { key: 'rate', label: 'Rate', w: 28, align: 'right' },
+              { key: 'taxable', label: 'Taxable\nValue', w: 31, align: 'right' },
+              { key: 'cgst', label: 'CGST', w: 29, align: 'right' },
+              { key: 'sgst', label: 'SGST', w: 29, align: 'right' },
+              { key: 'total', label: 'Total', w: 33, align: 'right' },
+            ]
+          : [
+              { key: 'desc', label: 'Description', w: 106, align: 'left' },
+              { key: 'qty', label: 'Qty', w: 20, align: 'center' },
+              { key: 'rate', label: 'Rate', w: 31, align: 'right' },
+              { key: 'taxable', label: 'Taxable\nValue', w: 34, align: 'right' },
+              { key: 'igst', label: 'IGST', w: 34, align: 'right' },
+              { key: 'total', label: 'Total', w: 35, align: 'right' },
+            ];
+
+        let pageNum = 0;
+        const drawPageFrameAndFooter = (pNum: number) => {
+          doc.save();
+          doc.rect(OUTER_M, OUTER_M, OUTER_W, OUTER_H).lineWidth(0.9).strokeColor(LINE).fillColor('#FFFFFF').fillAndStroke();
+          doc.restore();
+          doc.font(fontRegular).fontSize(4.7).fillColor(SUBTLE).text(
+            'This is a system-generated invoice; it may contain only a digital signature.',
+            X0,
+            OUTER_M + OUTER_H - 13,
+            { width: CW, align: 'center', lineBreak: false }
+          );
+          doc.font(fontRegular).fontSize(4.4).fillColor(SUBTLE).text(
+            `${websiteLabel} · E. & O.E. · Order ${order.orderNumber || order.id}${pNum > 1 ? ` · Cont. Pg ${pNum}` : ''}`,
+            X0,
+            OUTER_M + OUTER_H - 7.5,
+            { width: CW, align: 'center', lineBreak: false }
+          );
+        };
+
+        const drawTableHeader = (topY: number): number => {
+          const hdrH = 17;
+          doc.save();
+          doc.rect(X0, topY, CW, hdrH).fillColor(TH_BG).strokeColor(LINE).lineWidth(0.6).fillAndStroke();
+          doc.restore();
+          let cx = X0;
+          cols.forEach((col, ci) => {
+            if (ci > 0) {
+              doc.save();
+              doc.moveTo(cx, topY).lineTo(cx, topY + hdrH).lineWidth(0.5).strokeColor(LINE).stroke();
+              doc.restore();
+            }
+            const linesCount = col.label.includes('\n') ? 2 : 1;
+            const textY = linesCount === 2 ? topY + 2.5 : topY + 5.5;
+            doc.font(fontBold).fontSize(5.3).fillColor(INK).text(col.label, cx + 2, textY, {
+              width: col.w - 4,
+              align: col.align,
+              lineGap: 0.5,
+            });
+            cx += col.w;
+          });
+          return topY + hdrH;
+        };
+
+        const startNewInvoicePage = (isContinuation: boolean): number => {
+          doc.addPage({ size: [PAGE_W, PAGE_H], margin: 0 });
+          pageNum += 1;
+          drawPageFrameAndFooter(pageNum);
+
+          let y = OUTER_M + 7;
+
+          if (isContinuation) {
+            doc.font(fontBold).fontSize(8).fillColor(INK).text('TAX INVOICE (CONTINUED)', X0, y, {
+              width: 145,
+              lineBreak: false,
+            });
+            doc.font(fontRegular).fontSize(5.5).fillColor(MUTED).text(
+              `Inv: ${invoiceNo} · Ord: ${order.orderNumber || order.id}`,
+              X0 + 130,
+              y + 1.5,
+              { width: CW - 130, align: 'right', lineBreak: false, ellipsis: true }
+            );
+            y += 14;
+            return drawTableHeader(y);
+          }
+
+          // Top Header: Emblem (left) + TAX INVOICE (center-left) + Meta (right)
+          if (storeLogoBuffer) {
+            try {
+              doc.save();
+              doc.circle(X0 + 10, y + 10, 9.5).lineWidth(0.6).strokeColor(LINE).stroke();
+              doc.circle(X0 + 10, y + 10, 9).clip();
+              doc.image(storeLogoBuffer, X0 + 1.5, y + 1.5, { fit: [17, 17], align: 'center', valign: 'center' });
+              doc.restore();
+            } catch {
+              // ignore logo render issue
+            }
+          }
+
+          doc.font(fontBold).fontSize(10).fillColor(INK).text(
+            isB2B ? 'TAX INVOICE (B2B)' : 'TAX INVOICE',
+            X0 + (storeLogoBuffer ? 23 : 0),
+            y + 3,
+            { width: 120 }
+          );
+          if (order.orderStatus === 'Dispatched' || showDispatchInfo) {
+            doc.font(fontBold).fontSize(4.8).fillColor(MUTED).text(
+              'DELIVERY NOTE & TAX INVOICE',
+              X0 + (storeLogoBuffer ? 23 : 0),
+              y + 14.5,
+              { width: 120 }
+            );
+          } else {
+            doc.font(fontRegular).fontSize(4.8).fillColor(SUBTLE).text(
+              'ORIGINAL FOR RECIPIENT',
+              X0 + (storeLogoBuffer ? 23 : 0),
+              y + 14.5,
+              { width: 120 }
+            );
+          }
+          doc.font(fontBold).fontSize(4.7).fillColor(INK).text(
+            websiteLabel,
+            X0 + (storeLogoBuffer ? 23 : 0),
+            y + 20.5,
+            { width: 120, lineBreak: false }
+          );
+
+          // Right-aligned Invoice Meta block (exact match to reference)
+          const metaX = X0 + 132;
+          const metaW = CW - 132;
+          const metaLines = [
+            `Invoice No : ${invoiceNo}`,
+            `Invoice Date : ${invoiceDateStr}`,
+            `Order No : ${order.orderNumber || order.id}`,
+            `Payment Method : ${paymentMethodLabel}`,
+          ];
+          let my = y;
+          metaLines.forEach((line, li) => {
+            doc.font(li === 0 || li === 2 ? fontBold : fontRegular).fontSize(5.5).fillColor(INK).text(line, metaX, my, {
+              width: metaW,
+              align: 'right',
+              lineBreak: false,
+              ellipsis: true,
+            });
+            my += 7.2;
+          });
+
+          y = Math.max(y + 25, my) + 3;
+          doc.save();
+          doc.moveTo(X0, y).lineTo(X0 + CW, y).lineWidth(0.6).strokeColor(LINE).stroke();
+          doc.restore();
+          y += 5;
+
+          // Two-column Sold By / Delivered To block
+          const colGap = 8;
+          const halfW = (CW - colGap) / 2; // 126pt each
+          const rightX = X0 + halfW + colGap;
+
+          // Sold By (Left)
+          let ly = y;
+          doc.font(fontBold).fontSize(5.9).fillColor(INK).text('Sold By:', X0, ly, { width: halfW });
+          ly = doc.y + 1.2;
+          doc.font(fontBold).fontSize(5.6).fillColor(INK).text(legalName, X0, ly, { width: halfW });
+          ly = doc.y + 1;
+          doc.font(fontRegular).fontSize(5.3).fillColor(MUTED).text(sellerAddr, X0, ly, { width: halfW, lineGap: 0.7 });
+          ly = doc.y + 1;
+          if (sellerProfile.phone) {
+            doc.font(fontRegular).fontSize(5.2).fillColor(MUTED).text(`Ph: ${sellerProfile.phone}`, X0, ly, { width: halfW });
+            ly = doc.y + 0.8;
+          }
+          doc.font(fontRegular).fontSize(5.2).fillColor(INK).text(`State Code: ${sellerStateCode}`, X0, ly, { width: halfW });
+          ly = doc.y + 0.8;
+          if (sellerProfile.gstin) {
+            doc.font(fontBold).fontSize(5.2).fillColor(INK).text(`GSTIN: ${sellerProfile.gstin}`, X0, ly, { width: halfW });
+            ly = doc.y + 0.8;
+          }
+
+          // Delivered To (Right) — with Courier & AWB prominently right under State Code
+          let ry = y;
+          doc.font(fontBold).fontSize(5.9).fillColor(INK).text('Delivered To:', rightX, ry, { width: halfW });
+          ry = doc.y + 1.2;
+          doc.font(fontBold).fontSize(5.9).fillColor(INK).text(order.customerName, rightX, ry, { width: halfW });
+          ry = doc.y + 1;
+          doc.font(fontRegular).fontSize(5.3).fillColor(MUTED).text(delAddrLine || 'Address not provided', rightX, ry, {
+            width: halfW,
+            lineGap: 0.7,
+          });
+          ry = doc.y + 1;
+          const pinPhLine = [
+            order.pincode ? `PIN: ${order.pincode}` : '',
+            custPhone ? `Ph: ${custPhone}` : '',
+          ].filter(Boolean).join(', ');
+          if (pinPhLine) {
+            doc.font(fontBold).fontSize(5.3).fillColor(INK).text(pinPhLine, rightX, ry, { width: halfW });
+            ry = doc.y + 0.8;
+          }
+          doc.font(fontRegular).fontSize(5.2).fillColor(INK).text(`State Code: ${shippingStateCode}`, rightX, ry, { width: halfW });
+          ry = doc.y + 0.8;
+          if (showDispatchInfo) {
+            if (order.courierName) {
+              doc.font(fontBold).fontSize(5.3).fillColor(INK).text(`Courier: ${order.courierName}`, rightX, ry, { width: halfW });
+              ry = doc.y + 0.8;
+            }
+            doc.font(fontBold).fontSize(5.6).fillColor(INK).text(
+              `AWB No: ${order.awbNumber || 'Pending'}`,
+              rightX,
+              ry,
+              { width: halfW }
+            );
+            ry = doc.y + 0.8;
+          }
+
+          y = Math.max(ly, ry) + 2.5;
+
+          // Bill To strip (exact match to reference)
+          const billToParts = [
+            order.customerBusinessName || order.customerName,
+            order.customerBillingAddress || delAddrLine,
+            !order.customerBillingAddress && order.pincode ? order.pincode : '',
+            custPhone ? `Ph: ${custPhone}` : '',
+            `State Code: ${buyerStateCode}`,
+            cleanCustomerGstin ? `GSTIN: ${cleanCustomerGstin}` : '',
+          ].filter(Boolean);
+          doc.font(fontBold).fontSize(5.1);
+          const billLabelW = 24;
+          const billBodyText = billToParts.join(', ');
+          doc.font(fontBold).fontSize(5.2).fillColor(INK).text('Bill To: ', X0, y, { continued: true, width: CW });
+          doc.font(fontRegular).fontSize(5.1).fillColor(MUTED).text(billBodyText, { width: CW - billLabelW, lineGap: 0.6 });
+          y = doc.y + 2;
+
+          // Ship From strip (exact match to reference)
+          const shipFromText = [
+            legalName,
+            shipFromAddr,
+            sellerProfile.phone ? `Ph: ${sellerProfile.phone}` : '',
+          ].filter(Boolean).join(', ');
+          doc.font(fontBold).fontSize(5.2).fillColor(INK).text('Ship From: ', X0, y, { continued: true, width: CW });
+          doc.font(fontRegular).fontSize(5.1).fillColor(MUTED).text(shipFromText, { width: CW - 30, lineGap: 0.6 });
+          y = doc.y + 3.5;
+
+          return drawTableHeader(y);
+        };
+
+        let y = startNewInvoicePage(false);
+
+        // Draw Line Items inside bordered grid (matching reference exactly)
+        tableRows.forEach((line) => {
+          const isShipping = line.lineType === 'shipping';
+          const halfRate = Number((Number(line.gstRate || 0) / 2).toFixed(2));
+          const descColW = cols[0].w - 4;
+          const titleStr = isShipping ? 'Shipping Charges' : String(line.title || 'Item');
+          const metaParts = isShipping
+            ? [
+                line.hsnCode && Number(line.totalInclusive) > 0 ? `HSN: ${line.hsnCode}` : '',
+                Number(line.gstRate) > 0 ? `Incl. ${Number(line.gstRate)}% GST` : '',
+              ].filter(Boolean)
+            : [
+                line.sku ? `SKU: ${line.sku}` : '',
+                line.hsnCode ? `HSN: ${line.hsnCode}` : '',
+                line.size && line.size !== 'Standard' && line.size !== 'Free Size' ? `Size: ${line.size}` : '',
+              ].filter(Boolean);
+          const metaStr = metaParts.join(' · ');
+
+          doc.font(isShipping ? fontRegular : fontBold).fontSize(isShipping ? 5.3 : 5.6);
+          const titleH = doc.heightOfString(titleStr, { width: descColW, lineGap: 0.6 });
+          doc.font(fontRegular).fontSize(4.7);
+          const metaH = metaStr ? doc.heightOfString(metaStr, { width: descColW, lineGap: 0.4 }) + 1 : 0;
+          const rowH = Math.max(isShipping ? 13 : 20, Math.ceil(titleH + metaH) + 6);
+
+          if (y + rowH > MAX_CONTENT_Y - 12) {
+            y = startNewInvoicePage(true);
+          }
+
+          const rowTop = y;
+          // Row outer border + vertical column separators
+          doc.save();
+          doc.rect(X0, rowTop, CW, rowH).lineWidth(0.55).strokeColor(LINE).stroke();
+          let vx = X0;
+          cols.forEach((col, ci) => {
+            if (ci > 0) {
+              doc.moveTo(vx, rowTop).lineTo(vx, rowTop + rowH).lineWidth(0.5).strokeColor(LINE).stroke();
+            }
+            vx += col.w;
+          });
+          doc.restore();
+
+          // Cell contents (rounded strictly to 2 decimal places — NO floating point bugs!)
+          let cx = X0;
+          cols.forEach((col) => {
+            const cellW = col.w - 4;
+            if (col.key === 'desc') {
+              doc.font(isShipping ? fontRegular : fontBold).fontSize(isShipping ? 5.3 : 5.6).fillColor(INK).text(
+                titleStr,
+                cx + 2,
+                rowTop + 3,
+                { width: cellW, align: 'left', lineGap: 0.6 }
+              );
+              if (metaStr) {
+                doc.font(fontRegular).fontSize(4.7).fillColor(SUBTLE).text(metaStr, cx + 2, doc.y + 0.8, {
+                  width: cellW,
+                  align: 'left',
+                  lineGap: 0.4,
+                });
+              }
+            } else if (col.key === 'qty') {
+              doc.font(fontBold).fontSize(5.4).fillColor(INK).text(
+                isShipping ? '' : String(Number(line.quantity || 1)),
+                cx + 2,
+                rowTop + 3.5,
+                { width: cellW, align: 'center' }
+              );
+            } else if (col.key === 'rate') {
+              doc.font(fontRegular).fontSize(5.2).fillColor(INK).text(
+                fmt2(line.inclusiveUnitPrice),
+                cx + 2,
+                rowTop + 3.5,
+                { width: cellW, align: 'right' }
+              );
+            } else if (col.key === 'taxable') {
+              doc.font(fontRegular).fontSize(5.2).fillColor(INK).text(
+                fmt2(line.taxableValue),
+                cx + 2,
+                rowTop + 3.5,
+                { width: cellW, align: 'right' }
+              );
+            } else if (col.key === 'cgst') {
+              if (!isShipping || Number(line.cgst) > 0) {
+                doc.font(fontRegular).fontSize(4.6).fillColor(SUBTLE).text(`${halfRate}%`, cx + 2, rowTop + 2.8, {
+                  width: cellW,
+                  align: 'right',
+                });
+                doc.font(fontRegular).fontSize(5.0).fillColor(INK).text(fmt2(line.cgst), cx + 2, doc.y + 0.5, {
+                  width: cellW,
+                  align: 'right',
+                });
+              }
+            } else if (col.key === 'sgst') {
+              if (!isShipping || Number(line.sgst) > 0) {
+                doc.font(fontRegular).fontSize(4.6).fillColor(SUBTLE).text(`${halfRate}%`, cx + 2, rowTop + 2.8, {
+                  width: cellW,
+                  align: 'right',
+                });
+                doc.font(fontRegular).fontSize(5.0).fillColor(INK).text(fmt2(line.sgst), cx + 2, doc.y + 0.5, {
+                  width: cellW,
+                  align: 'right',
+                });
+              }
+            } else if (col.key === 'igst') {
+              if (!isShipping || Number(line.igst) > 0) {
+                doc.font(fontRegular).fontSize(4.6).fillColor(SUBTLE).text(`${Number(line.gstRate || 0)}%`, cx + 2, rowTop + 2.8, {
+                  width: cellW,
+                  align: 'right',
+                });
+                doc.font(fontRegular).fontSize(5.0).fillColor(INK).text(fmt2(line.igst), cx + 2, doc.y + 0.5, {
+                  width: cellW,
+                  align: 'right',
+                });
+              }
+            } else if (col.key === 'total') {
+              doc.font(fontBold).fontSize(5.3).fillColor(INK).text(
+                fmt2(line.totalInclusive),
+                cx + 2,
+                rowTop + 3.5,
+                { width: cellW, align: 'right' }
+              );
+            }
+            cx += col.w;
+          });
+
+          y = rowTop + rowH;
+        });
+
+        // Summary Block (Amount in Words left, Discount/Tax/Total right) + Signature footer
+        const wordsText = amountInrToWords(totals.grandTotal || 0);
+        const leftSumW = 148;
+        const rightSumX = X0 + leftSumW + 6;
+        const rightSumW = CW - leftSumW - 6; // 106pt
+
+        const sumRows: Array<{ label: string; value: string; bold?: boolean }> = [
+          ...(totalSavingsAmt > 0 ? [{ label: 'Discount', value: money(totalSavingsAmt) }] : []),
+          { label: 'Taxable Value', value: money(totals.taxableTotal) },
+          { label: 'Total Tax (Inclusive)', value: money(totals.totalGst) },
+          { label: 'Total', value: money(totals.grandTotal), bold: true },
+        ];
+
+        doc.font(fontRegular).fontSize(5.2);
+        const wordsH = doc.heightOfString(wordsText, { width: leftSumW, lineGap: 0.8 }) + 22;
+        const rightSumH = sumRows.length * 9.8 + 4;
+        const sigBlockH = sigImgBuffer ? 38 : 28;
+        const neededBottomH = Math.max(wordsH, rightSumH) + sigBlockH + 8;
+
+        if (y + neededBottomH > MAX_CONTENT_Y) {
+          doc.addPage({ size: [PAGE_W, PAGE_H], margin: 0 });
+          pageNum += 1;
+          drawPageFrameAndFooter(pageNum);
+          y = OUTER_M + 10;
+          doc.font(fontBold).fontSize(7.2).fillColor(INK).text(
+            `TAX INVOICE SUMMARY · ${invoiceNo}`,
+            X0,
+            y,
+            { width: CW }
+          );
+          y += 14;
+        } else {
+          y += 6;
+        }
+
+        // Left: Amount chargeable in words
+        doc.font(fontBold).fontSize(5.5).fillColor(INK).text(
+          'Amount chargeable (In words / currency):',
+          X0,
+          y,
+          { width: leftSumW }
+        );
+        doc.font(fontRegular).fontSize(5.3).fillColor(MUTED).text(
+          wordsText,
+          X0,
+          doc.y + 1.5,
+          { width: leftSumW, lineGap: 0.8 }
+        );
+        doc.font(fontRegular).fontSize(4.9).fillColor(SUBTLE).text(
+          `Items: ${rawGstItems.length}  |  Total Units: ${totalItemUnits}${isIntra ? '  |  CGST+SGST' : '  |  IGST'}`,
+          X0,
+          doc.y + 2,
+          { width: leftSumW }
+        );
+        const leftEndY = doc.y;
+
+        // Right: Totals breakdown (exact match to reference)
+        let rsy = y;
+        sumRows.forEach((row) => {
+          if (row.bold) {
+            doc.save();
+            doc.moveTo(rightSumX, rsy - 0.5).lineTo(rightSumX + rightSumW, rsy - 0.5).lineWidth(0.7).strokeColor(LINE).stroke();
+            doc.restore();
+            rsy += 2;
+          }
+          doc.font(row.bold ? fontBold : fontRegular).fontSize(row.bold ? 6.4 : 5.4).fillColor(INK).text(
+            row.label,
+            rightSumX,
+            rsy,
+            { width: rightSumW - 42, align: 'right', lineBreak: false }
+          );
+          doc.font(row.bold ? fontBold : fontRegular).fontSize(row.bold ? 6.4 : 5.4).fillColor(INK).text(
+            row.value,
+            rightSumX + rightSumW - 42,
+            rsy,
+            { width: 42, align: 'right', lineBreak: false }
+          );
+          rsy += row.bold ? 9.2 : 8.0;
+        });
+
+        // Pre-compute bottom Customer Care & Community Card dimensions so
+        // totals + signature + Thank You + QR codes + Return Policy stay on Page 1 whenever possible
+        const qrCount = promoQrs.length;
+        const qrBoxSize = qrCount >= 5 ? 34 : qrCount === 4 ? 38 : 42;
+        const qrSlotW = qrCount >= 5 ? 49 : qrCount === 4 ? 58 : 66;
+        const qrGap = qrCount > 1 ? Math.min(12, Math.max(3.5, (CW - qrCount * qrSlotW) / (qrCount - 1))) : 0;
+        const totalQrRowW = qrCount * qrSlotW + Math.max(0, qrCount - 1) * qrGap;
+        const qrStartX = X0 + (CW - totalQrRowW) / 2;
+
+        doc.font(fontRegular).fontSize(4.2);
+        const policyTextW = CW - 10;
+        const policyBodyH = doc.heightOfString(`Return Policy: ${returnPolicyText}`, {
+          width: policyTextW,
+          lineGap: 0.55,
+        });
+        const policyBoxH = Math.ceil(policyBodyH) + (supportContactParts.length > 0 ? 11 : 6);
+        const thankYouH = 14.5;
+        const qrSectionH = qrCount > 0 ? qrBoxSize + 12.5 : 0;
+        const careBlockH = 4 + thankYouH + (qrSectionH ? qrSectionH + 3 : 0) + policyBoxH;
+
+        const sigBlockHActual = Math.max(sigImgBuffer ? 33 : 26, qrBuf && showDispatchInfo ? 28 : 0);
+        const naturalSigY = Math.max(leftEndY, rsy) + 4;
+        const combinedBottomH = sigBlockHActual + 3 + careBlockH;
+        const fitsAllOnPage = naturalSigY + combinedBottomH <= MAX_CONTENT_Y;
+        const sigAnchorY = fitsAllOnPage
+          ? MAX_CONTENT_Y - combinedBottomH
+          : Math.max(naturalSigY, MAX_CONTENT_Y - (sigImgBuffer ? 40 : 30));
+
+        if (qrBuf && showDispatchInfo) {
+          const qs = 28;
+          doc.save();
+          doc.rect(X0, sigAnchorY, qs + 2, qs + 2).lineWidth(0.5).strokeColor(LINE).fillColor('#FFFFFF').fillAndStroke();
+          doc.restore();
+          doc.image(qrBuf, X0 + 1, sigAnchorY + 1, { width: qs, height: qs });
+          doc.font(fontRegular).fontSize(4.4).fillColor(SUBTLE).text('Scan to track', X0 + qs + 5, sigAnchorY + 10, {
+            width: 56,
+            lineBreak: false,
+          });
+          if (order.awbNumber) {
+            doc.font(fontMono).fontSize(4.3).fillColor(INK).text(order.awbNumber, X0 + qs + 5, sigAnchorY + 16, {
+              width: 78,
+              lineBreak: false,
+              ellipsis: true,
+            });
+          }
+        }
+
+        const sigRightW = 115;
+        const sigRightX = X0 + CW - sigRightW;
+        doc.font(fontBold).fontSize(5.2).fillColor(INK).text(`For ${legalName}`, sigRightX, sigAnchorY, {
+          width: sigRightW,
+          align: 'right',
+          lineBreak: false,
+          ellipsis: true,
+        });
+        if (sigImgBuffer) {
+          try {
+            doc.image(sigImgBuffer, sigRightX + sigRightW - 72, sigAnchorY + 6.5, {
+              fit: [72, 21],
+              align: 'right',
+              valign: 'center',
+            });
+          } catch {
+            // ignore signature image error
+          }
+          doc.font(fontRegular).fontSize(5.2).fillColor(MUTED).text('Authorized Signature', sigRightX, sigAnchorY + 29, {
+            width: sigRightW,
+            align: 'right',
+          });
+        } else {
+          doc.save();
+          doc.moveTo(sigRightX + 35, sigAnchorY + 19).lineTo(sigRightX + sigRightW, sigAnchorY + 19).lineWidth(0.5).strokeColor(SUBTLE).stroke();
+          doc.restore();
+          doc.font(fontRegular).fontSize(5.2).fillColor(MUTED).text('Authorized Signature', sigRightX, sigAnchorY + 21, {
+            width: sigRightW,
+            align: 'right',
+          });
+        }
+        let careY = sigAnchorY + sigBlockHActual + 3;
+        if (!fitsAllOnPage) {
+          doc.addPage({ size: [PAGE_W, PAGE_H], margin: 0 });
+          pageNum += 1;
+          drawPageFrameAndFooter(pageNum);
+          careY = OUTER_M + 16;
+          doc.font(fontBold).fontSize(7.5).fillColor(INK).text(
+            `${(sellerProfile.tradeName || legalName).toUpperCase()} — THANK YOU & STORE INFO`,
+            X0,
+            careY,
+            { width: CW, align: 'center' }
+          );
+          doc.font(fontRegular).fontSize(5.2).fillColor(SUBTLE).text(
+            `Order: ${order.orderNumber || order.id}  ·  Invoice: ${invoiceNo}`,
+            X0,
+            careY + 11,
+            { width: CW, align: 'center' }
+          );
+          careY += 26;
+        }
+
+        // Crisp dashed tear/divider line
+        doc.save();
+        doc.moveTo(X0, careY).lineTo(X0 + CW, careY).lineWidth(0.6).dash(2.2, { space: 2 }).strokeColor(LINE).stroke();
+        doc.undash();
+        doc.restore();
+        careY += 3.5;
+
+        // Thank You Note + Website Name
+        const displayBrand = sellerProfile.tradeName || legalName || 'Neydhal Clothing';
+        doc.font(fontBold).fontSize(6.0).fillColor(INK).text(
+          `Thank you for shopping with ${displayBrand}!`,
+          X0,
+          careY,
+          { width: CW, align: 'center', lineBreak: false }
+        );
+        doc.font(fontRegular).fontSize(4.6).fillColor(MUTED).text(
+          `We hope you love your handpicked drape. Shop again at ${websiteLabel}`,
+          X0,
+          careY + 7.2,
+          { width: CW, align: 'center', lineBreak: false }
+        );
+        careY += thankYouH;
+
+        // Social Media & Website QR Codes Row
+        if (promoQrs.length > 0) {
+          promoQrs.forEach((entry, idx) => {
+            const slotX = qrStartX + idx * (qrSlotW + qrGap);
+            const boxX = slotX + (qrSlotW - qrBoxSize) / 2;
+            doc.save();
+            doc.rect(boxX, careY, qrBoxSize, qrBoxSize).lineWidth(0.6).strokeColor(LINE).fillColor('#FFFFFF').fillAndStroke();
+            doc.restore();
+            if (entry.buffer) {
+              const pad = 1.5;
+              doc.image(entry.buffer, boxX + pad, careY + pad, {
+                width: qrBoxSize - pad * 2,
+                height: qrBoxSize - pad * 2,
+              });
+            }
+            doc.font(fontBold).fontSize(4.7).fillColor(INK).text(
+              entry.label,
+              slotX,
+              careY + qrBoxSize + 1.2,
+              { width: qrSlotW, align: 'center', lineBreak: false }
+            );
+            doc.font(fontRegular).fontSize(3.9).fillColor(MUTED).text(
+              entry.handle,
+              slotX,
+              careY + qrBoxSize + 6.5,
+              { width: qrSlotW, align: 'center', lineBreak: false, ellipsis: true }
+            );
+          });
+          careY += qrSectionH + 3;
+        }
+
+        // Return Policy Box
+        doc.save();
+        doc.rect(X0, careY, CW, policyBoxH).fillColor(TH_BG).strokeColor(LINE).lineWidth(0.55).fillAndStroke();
+        doc.restore();
+        doc.font(fontBold).fontSize(4.3).fillColor(INK).text(
+          'Return Policy: ',
+          X0 + 5,
+          careY + 3,
+          { width: policyTextW, continued: true, lineGap: 0.55 }
+        );
+        doc.font(fontRegular).fontSize(4.2).fillColor(MUTED).text(
+          returnPolicyText,
+          { width: policyTextW, lineGap: 0.55 }
+        );
+        if (supportContactParts.length > 0 || fullPolicyUrlLabel) {
+          const footerLine = [
+            supportContactParts.length > 0 ? supportContactParts.join(' · ') : '',
+            `Policy: ${fullPolicyUrlLabel}`,
+          ].filter(Boolean).join('  |  ');
+          doc.font(fontBold).fontSize(3.9).fillColor(INK).text(
+            footerLine,
+            X0 + 5,
+            careY + policyBoxH - 6.2,
+            { width: policyTextW, align: 'center', lineBreak: false, ellipsis: true }
+          );
+        }
+      });
 
       doc.end();
     } catch (err) {
@@ -27425,6 +29314,216 @@ export function createApiApp(): express.Express {
       const invoiceToken = createOrderInvoiceToken(resolvedId);
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, orderId: resolvedId, adminInvoiceToken, invoiceToken });
+    }
+  );
+
+  const loadAuthorizedAdminOrdersForPdf = async (
+    body: Record<string, unknown>
+  ): Promise<{
+    orders: FulfillmentPdfOrder[];
+    sellerProfile: SellerTaxProfile;
+    socialLinks: Partial<StoreSocialLinks>;
+    storePolicies: Partial<StorePolicies>;
+  }> => {
+    const bucketLabel = String(body.bucketLabel || '').trim().slice(0, 80);
+    const rawIds = Array.isArray(body.orderIds)
+      ? Array.from(
+          new Set(
+            body.orderIds
+              .map((v) => String(v || '').trim())
+              .filter(Boolean)
+          )
+        ).slice(0, 200)
+      : [];
+
+    if (supabaseAdmin) {
+      if (rawIds.length === 0) {
+        return {
+          orders: [],
+          sellerProfile: DEFAULT_SELLER_TAX_PROFILE,
+          socialLinks: readSocialLinksFallbackFile(),
+          storePolicies: readStorePoliciesFallbackFile(),
+        };
+      }
+      const settingsRow = await fetchStoreSettingsRow(supabaseAdmin, 'public').catch(() => ({}));
+      const sellerProfile = extractSellerTaxProfileFromSettingsRow(settingsRow as Record<string, unknown>);
+      const socialLinks = extractSocialLinksFromSettingsRow(settingsRow as Record<string, unknown>);
+      const storePolicies = extractStorePoliciesFromSettingsRow(settingsRow as Record<string, unknown>);
+      const foundByKey = new Map<string, Record<string, unknown>>();
+      const CHUNK_SIZE = 50;
+      for (let i = 0; i < rawIds.length; i += CHUNK_SIZE) {
+        const chunk = rawIds.slice(i, i + CHUNK_SIZE);
+        let resById = await supabaseAdmin
+          .from('orders')
+          .select(getOrderAdminColumns() as '*')
+          .in('id', chunk);
+        for (let a = 0; a < 3 && resById.error && detectAndDisableUnsupportedOrderColumn(resById.error); a += 1) {
+          resById = await supabaseAdmin
+            .from('orders')
+            .select(getOrderAdminColumns() as '*')
+            .in('id', chunk);
+        }
+        if (resById.error) throw resById.error;
+        for (const r of (resById.data || []) as unknown as Array<Record<string, unknown>>) {
+          foundByKey.set(String(r.id || '').trim(), r);
+          if (r.order_number) foundByKey.set(String(r.order_number).trim().toLowerCase(), r);
+        }
+      }
+
+      const missingIds = rawIds.filter((id) => !foundByKey.has(id) && !foundByKey.has(id.toLowerCase()));
+      for (let i = 0; i < missingIds.length; i += CHUNK_SIZE) {
+        const chunk = missingIds.slice(i, i + CHUNK_SIZE);
+        let resByNum = await supabaseAdmin
+          .from('orders')
+          .select(getOrderAdminColumns() as '*')
+          .in('order_number', chunk);
+        for (let a = 0; a < 3 && resByNum.error && detectAndDisableUnsupportedOrderColumn(resByNum.error); a += 1) {
+          resByNum = await supabaseAdmin
+            .from('orders')
+            .select(getOrderAdminColumns() as '*')
+            .in('order_number', chunk);
+        }
+        if (resByNum.error) throw resByNum.error;
+        for (const r of (resByNum.data || []) as unknown as Array<Record<string, unknown>>) {
+          foundByKey.set(String(r.id || '').trim(), r);
+          if (r.order_number) foundByKey.set(String(r.order_number).trim().toLowerCase(), r);
+        }
+      }
+
+      const orderedRows: Array<Record<string, unknown>> = [];
+      const seenIds = new Set<string>();
+      for (const reqId of rawIds) {
+        const row = foundByKey.get(reqId) || foundByKey.get(reqId.toLowerCase());
+        if (!row) continue;
+        const rid = String(row.id || '');
+        if (seenIds.has(rid)) continue;
+        seenIds.add(rid);
+        orderedRows.push(row);
+      }
+
+      const mappedOrders = orderedRows.map((row) => mapOrderRowToClient(row));
+      const enrichedOrders = await enrichOrdersWithProductImages(mappedOrders);
+      const orders = enrichedOrders.map((ord) =>
+        normalizeFulfillmentPdfOrder(ord as unknown as Record<string, unknown>, bucketLabel)
+      );
+      return { orders, sellerProfile, socialLinks, storePolicies };
+    }
+
+    // Local preview fallback when Supabase is not configured on the server
+    const rawOrders = Array.isArray(body.orders) ? body.orders.slice(0, 200) : [];
+    const orders = rawOrders
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
+      .map((o) => normalizeFulfillmentPdfOrder(o, bucketLabel));
+    const incomingSeller =
+      body.sellerTaxProfile && typeof body.sellerTaxProfile === 'object'
+        ? (body.sellerTaxProfile as Partial<SellerTaxProfile>)
+        : {};
+    const sellerProfile: SellerTaxProfile = {
+      ...DEFAULT_SELLER_TAX_PROFILE,
+      ...(incomingSeller.legalName ? { legalName: String(incomingSeller.legalName).trim().slice(0, 120) } : {}),
+      ...(incomingSeller.tradeName ? { tradeName: String(incomingSeller.tradeName).trim().slice(0, 120) } : {}),
+      ...(incomingSeller.gstin ? { gstin: String(incomingSeller.gstin).trim().slice(0, 30) } : {}),
+      ...(incomingSeller.phone ? { phone: String(incomingSeller.phone).trim().slice(0, 40) } : {}),
+      ...(incomingSeller.email ? { email: String(incomingSeller.email).trim().slice(0, 120) } : {}),
+      ...(incomingSeller.address ? { address: String(incomingSeller.address).trim().slice(0, 260) } : {}),
+      ...(incomingSeller.shipFromAddress
+        ? { shipFromAddress: String(incomingSeller.shipFromAddress).trim().slice(0, 260) }
+        : {}),
+      ...(incomingSeller.state ? { state: String(incomingSeller.state).trim().slice(0, 80) } : {}),
+      ...(incomingSeller.stateCode ? { stateCode: String(incomingSeller.stateCode).trim().slice(0, 8) } : {}),
+      ...(incomingSeller.signatureImageUrl
+        ? { signatureImageUrl: String(incomingSeller.signatureImageUrl).trim().slice(0, 500) }
+        : {}),
+    };
+    const fileSocial = readSocialLinksFallbackFile();
+    const incomingSocial =
+      body.socialLinks && typeof body.socialLinks === 'object'
+        ? (body.socialLinks as Partial<StoreSocialLinks>)
+        : {};
+    const socialLinks = sanitizeSocialLinks(
+      { ...fileSocial, ...incomingSocial },
+      sellerProfile.phone || fileSocial.whatsapp || ''
+    );
+    const storePolicies = readStorePoliciesFallbackFile();
+    return { orders, sellerProfile, socialLinks, storePolicies };
+  };
+
+  app.post(
+    '/api/admin/orders/packing-slip-pdf',
+    requireConsoleAccess(['staff_buckets', 'analytics'], 'view'),
+    async (req, res) => {
+      if (!isSameOriginStateChange(req)) {
+        res.status(403).json({ error: 'Cross-origin PDF requests are not allowed.' });
+        return;
+      }
+      try {
+        const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+        const { orders, sellerProfile } = await loadAuthorizedAdminOrdersForPdf(body);
+        if (orders.length === 0) {
+          res.status(404).json({ error: 'No matching orders found to generate packing slip PDF.' });
+          return;
+        }
+        const bucketLabel = String(body.bucketLabel || '').trim().slice(0, 80);
+        const includePicklist = body.includePicklist !== false;
+        const pdfBuffer = await renderPackingSlipPdfBuffer(orders, sellerProfile, {
+          bucketLabel,
+          includePicklist,
+        });
+        const dateTag = new Date().toISOString().slice(0, 10);
+        const rawName =
+          orders.length === 1
+            ? `Packing_Slip_${orders[0].orderNumber}.pdf`
+            : `Packing_Slips_To_Be_Packed_${orders.length}_orders_${dateTag}.pdf`;
+        const safeFileName = rawName.replace(/[^A-Za-z0-9._-]/g, '_') || 'Packing_Slip.pdf';
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+        res.setHeader('Content-Length', String(pdfBuffer.length));
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(pdfBuffer);
+      } catch (err) {
+        console.error('Packing slip PDF generation failed:', err);
+        res.status(500).json({ error: 'Could not generate packing slip PDF right now.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/orders/delivery-label-pdf',
+    requireConsoleAccess(['staff_buckets', 'analytics'], 'view'),
+    async (req, res) => {
+      if (!isSameOriginStateChange(req)) {
+        res.status(403).json({ error: 'Cross-origin PDF requests are not allowed.' });
+        return;
+      }
+      try {
+        const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+        const includeDispatch = Boolean(body.includeDispatch);
+        const { orders, sellerProfile, socialLinks, storePolicies } = await loadAuthorizedAdminOrdersForPdf(body);
+        if (orders.length === 0) {
+          res.status(404).json({ error: 'No matching orders found to generate 4x6 delivery note PDF.' });
+          return;
+        }
+        const pdfBuffer = await renderDeliveryLabel4x6PdfBuffer(orders, sellerProfile, {
+          includeDispatch,
+          socialLinks,
+          storePolicies,
+        });
+        const dateTag = new Date().toISOString().slice(0, 10);
+        const stageSlug = includeDispatch ? 'Dispatched' : 'Packed_Ready';
+        const rawName =
+          orders.length === 1
+            ? `Tax_Invoice_4x6_${orders[0].invoiceNumber || orders[0].orderNumber}.pdf`
+            : `Tax_Invoices_4x6_${stageSlug}_${orders.length}_orders_${dateTag}.pdf`;
+        const safeFileName = rawName.replace(/[^A-Za-z0-9._-]/g, '_') || 'Tax_Invoice_4x6.pdf';
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+        res.setHeader('Content-Length', String(pdfBuffer.length));
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(pdfBuffer);
+      } catch (err) {
+        console.error('4x6 delivery note PDF generation failed:', err);
+        res.status(500).json({ error: 'Could not generate 4x6 delivery note PDF right now.' });
+      }
     }
   );
 

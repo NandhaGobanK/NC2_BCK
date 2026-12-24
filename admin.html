@@ -2710,7 +2710,7 @@
           <div class="flex flex-col gap-3">
             <div
               id="order-stage-filter-boxes"
-              class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-2.5 w-full"
+              class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-7 gap-2.5 w-full"
               role="group"
               aria-label="Filter orders by status"
             >
@@ -2775,27 +2775,38 @@
                 tabindex="0"
                 aria-pressed="false"
                 data-order-filter="ToBePacked"
-                class="order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-3 flex flex-col justify-between gap-2.5 transition-all"
+                class="order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-2.5 sm:p-3 flex flex-col justify-between gap-2.5 min-w-0 transition-all"
               >
-                <div class="flex items-start justify-between gap-2">
+                <div class="flex items-start justify-between gap-2 min-w-0">
                   <div class="min-w-0">
                     <span class="stage-title block text-xs font-semibold tracking-wide">To be packed</span>
                     <span class="stage-sub block text-[10px] font-medium text-stone-500 mt-0.5">Yet to be packed</span>
                     <span data-order-value="ToBePacked" class="stage-value block mt-1 text-xs sm:text-sm font-bold tabular-nums text-stone-700">₹0</span>
                   </div>
-                  <span data-order-count="ToBePacked" class="stage-count text-xl font-bold tabular-nums leading-none text-[#431067]">0</span>
+                  <span data-order-count="ToBePacked" class="stage-count text-xl font-bold tabular-nums leading-none shrink-0 text-[#431067]">0</span>
                 </div>
-                <div class="flex items-center justify-between gap-2 pt-2 border-t border-stonewarm/70 stage-divider">
+                <div class="flex flex-col gap-1.5 min-w-0 pt-2 border-t border-stonewarm/70 stage-divider">
                   <span class="stage-hint text-[10px] font-medium uppercase tracking-wider text-stone-500">Filter</span>
-                  <button
-                    type="button"
-                    data-download-csv="ToBePacked"
-                    title="Download Yet to be Packed Orders CSV"
-                    class="order-stage-csv-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors"
-                  >
-                    <i class="fa-solid fa-download text-[9px]" aria-hidden="true"></i>
-                    <span>CSV</span>
-                  </button>
+                  <div class="flex flex-wrap items-center gap-1 w-full min-w-0">
+                    <button
+                      type="button"
+                      data-download-pdf="ToBePacked"
+                      title="Download Packing Slip PDF for all To be packed orders"
+                      class="order-stage-pdf-btn flex-1 min-w-[46px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-[#431067] hover:bg-[#2F094B] text-white border border-[#431067] transition-colors"
+                    >
+                      <i class="fa-solid fa-file-pdf text-[9px] shrink-0" aria-hidden="true"></i>
+                      <span>PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-download-csv="ToBePacked"
+                      title="Download Yet to be Packed Orders CSV"
+                      class="order-stage-csv-btn flex-1 min-w-[46px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors"
+                    >
+                      <i class="fa-solid fa-download text-[9px] shrink-0" aria-hidden="true"></i>
+                      <span>CSV</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -2804,26 +2815,37 @@
                 tabindex="0"
                 aria-pressed="false"
                 data-order-filter="PackedReady"
-                class="order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-3 flex flex-col justify-between gap-2.5 transition-all"
+                class="order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-2.5 sm:p-3 flex flex-col justify-between gap-2.5 min-w-0 transition-all"
               >
-                <div class="flex items-start justify-between gap-2">
+                <div class="flex items-start justify-between gap-2 min-w-0">
                   <div class="min-w-0">
                     <span class="stage-title block text-xs font-semibold tracking-wide leading-snug">Packed and Ready to Dispatch</span>
                     <span data-order-value="PackedReady" class="stage-value block mt-1 text-xs sm:text-sm font-bold tabular-nums text-stone-700">₹0</span>
                   </div>
-                  <span data-order-count="PackedReady" class="stage-count text-xl font-bold tabular-nums leading-none text-[#431067]">0</span>
+                  <span data-order-count="PackedReady" class="stage-count text-xl font-bold tabular-nums leading-none shrink-0 text-[#431067]">0</span>
                 </div>
-                <div class="flex items-center justify-between gap-2 pt-2 border-t border-stonewarm/70 stage-divider">
+                <div class="flex flex-col gap-1.5 min-w-0 pt-2 border-t border-stonewarm/70 stage-divider">
                   <span class="stage-hint text-[10px] font-medium uppercase tracking-wider text-stone-500">Filter</span>
-                  <button
-                    type="button"
-                    data-download-csv="PackedReady"
-                    title="Download Packed and Ready to Dispatch Orders CSV"
-                    class="order-stage-csv-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors"
-                  >
-                    <i class="fa-solid fa-download text-[9px]" aria-hidden="true"></i>
-                    <span>CSV</span>
-                  </button>
+                  <div class="flex flex-wrap items-center gap-1 w-full min-w-0">
+                    <button
+                      type="button"
+                      data-download-pdf="PackedReady"
+                      title="Download 4×6 Thermal Tax Invoice PDF for all Packed & Ready orders"
+                      class="order-stage-pdf-btn flex-1 min-w-[58px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-[#431067] hover:bg-[#2F094B] text-white border border-[#431067] transition-colors"
+                    >
+                      <i class="fa-solid fa-file-pdf text-[9px] shrink-0" aria-hidden="true"></i>
+                      <span>4×6 PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-download-csv="PackedReady"
+                      title="Download Packed and Ready to Dispatch Orders CSV"
+                      class="order-stage-csv-btn flex-1 min-w-[46px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors"
+                    >
+                      <i class="fa-solid fa-download text-[9px] shrink-0" aria-hidden="true"></i>
+                      <span>CSV</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -2832,26 +2854,37 @@
                 tabindex="0"
                 aria-pressed="false"
                 data-order-filter="Dispatched"
-                class="order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-3 flex flex-col justify-between gap-2.5 transition-all"
+                class="order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-2.5 sm:p-3 flex flex-col justify-between gap-2.5 min-w-0 transition-all"
               >
-                <div class="flex items-start justify-between gap-2">
+                <div class="flex items-start justify-between gap-2 min-w-0">
                   <div class="min-w-0">
                     <span class="stage-title block text-xs font-semibold tracking-wide">Dispatched</span>
                     <span data-order-value="Dispatched" class="stage-value block mt-1 text-xs sm:text-sm font-bold tabular-nums text-stone-700">₹0</span>
                   </div>
-                  <span data-order-count="Dispatched" class="stage-count text-xl font-bold tabular-nums leading-none text-[#431067]">0</span>
+                  <span data-order-count="Dispatched" class="stage-count text-xl font-bold tabular-nums leading-none shrink-0 text-[#431067]">0</span>
                 </div>
-                <div class="flex items-center justify-between gap-2 pt-2 border-t border-stonewarm/70 stage-divider">
+                <div class="flex flex-col gap-1.5 min-w-0 pt-2 border-t border-stonewarm/70 stage-divider">
                   <span class="stage-hint text-[10px] font-medium uppercase tracking-wider text-stone-500">Filter</span>
-                  <button
-                    type="button"
-                    data-download-csv="Dispatched"
-                    title="Download Dispatched Orders CSV"
-                    class="order-stage-csv-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors"
-                  >
-                    <i class="fa-solid fa-download text-[9px]" aria-hidden="true"></i>
-                    <span>CSV</span>
-                  </button>
+                  <div class="flex flex-wrap items-center gap-1 w-full min-w-0">
+                    <button
+                      type="button"
+                      data-download-pdf="Dispatched"
+                      title="Download 4×6 Thermal Tax Invoice PDF (with Courier & AWB) for all Dispatched orders"
+                      class="order-stage-pdf-btn flex-1 min-w-[58px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-[#431067] hover:bg-[#2F094B] text-white border border-[#431067] transition-colors"
+                    >
+                      <i class="fa-solid fa-file-pdf text-[9px] shrink-0" aria-hidden="true"></i>
+                      <span>4×6 PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-download-csv="Dispatched"
+                      title="Download Dispatched Orders CSV"
+                      class="order-stage-csv-btn flex-1 min-w-[46px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors"
+                    >
+                      <i class="fa-solid fa-download text-[9px] shrink-0" aria-hidden="true"></i>
+                      <span>CSV</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -3004,6 +3037,15 @@
                 <p id="orders-packing-picklist-scope-note" class="text-[11px] text-stone-500 mt-0.5 hidden"></p>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  id="orders-packing-picklist-pdf-btn"
+                  type="button"
+                  title="Download Cumulative Pick List + Individual Order Packing Slips (A4 PDF)"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-[#431067] hover:bg-[#2F094B] border border-[#431067] rounded-lg transition-colors"
+                >
+                  <i class="fa-solid fa-file-pdf text-[10px]" aria-hidden="true"></i>
+                  <span>Packing PDF</span>
+                </button>
                 <button
                   id="orders-packing-picklist-print-btn"
                   type="button"
@@ -10516,6 +10558,7 @@
           staffBucketPills: document.getElementById('staff-bucket-pills'),
           orderStatusFilterBtns: document.querySelectorAll('.order-status-filter-btn'),
           orderStageCsvBtns: document.querySelectorAll('.order-stage-csv-btn'),
+          orderStagePdfBtns: document.querySelectorAll('.order-stage-pdf-btn'),
           ordersSearchInput: document.getElementById('orders-search-input'),
           ordersStageHeading: document.getElementById('orders-stage-heading'),
           ordersVisibleCountBadge: document.getElementById('orders-visible-count-badge'),
@@ -10526,6 +10569,7 @@
           ordersPackingPicklistSummary: document.getElementById('orders-packing-picklist-summary'),
           ordersPackingPicklistScopeNote: document.getElementById('orders-packing-picklist-scope-note'),
           ordersPackingPicklistBody: document.getElementById('orders-packing-picklist-body'),
+          ordersPackingPicklistPdfBtn: document.getElementById('orders-packing-picklist-pdf-btn'),
           ordersPackingPicklistPrintBtn: document.getElementById('orders-packing-picklist-print-btn'),
           ordersPackingPicklistCsvBtn: document.getElementById('orders-packing-picklist-csv-btn'),
           ordersPackingPicklistCloseBtn: document.getElementById('orders-packing-picklist-close-btn'),
@@ -20863,6 +20907,128 @@
           }
         }
 
+        function parseFilenameFromContentDisposition(headerVal, fallbackName) {
+          const raw = String(headerVal || '');
+          const match = /filename="?([^";]+)"?/i.exec(raw);
+          if (match && match[1]) {
+            return match[1].trim().replace(/[^A-Za-z0-9._-]/g, '_') || fallbackName;
+          }
+          return fallbackName;
+        }
+
+        async function downloadOrdersCustomPdf(endpoint, payload, fallbackFileName, triggerBtn) {
+          if (triggerBtn && triggerBtn.dataset.downloading === '1') return;
+          const prevHtml = triggerBtn ? triggerBtn.innerHTML : '';
+          if (triggerBtn) {
+            triggerBtn.dataset.downloading = '1';
+            triggerBtn.disabled = true;
+            triggerBtn.classList.add('opacity-60', 'pointer-events-none');
+            triggerBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i><span>PDF…</span>';
+          }
+          try {
+            const bearerToken = readConsoleBearerToken();
+            const headers = {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+            };
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              credentials: 'include',
+              cache: 'no-store',
+              headers,
+              body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+              const errBody = await res.json().catch(() => ({}));
+              throw new Error((errBody && errBody.error) || 'Could not generate PDF.');
+            }
+            const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+            if (!contentType.includes('application/pdf')) {
+              throw new Error('Server did not return a PDF document.');
+            }
+            const fileName = parseFilenameFromContentDisposition(
+              res.headers.get('content-disposition'),
+              fallbackFileName || 'Neydhal_Orders.pdf'
+            );
+            const blob = await res.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            const tmp = document.createElement('a');
+            tmp.href = blobUrl;
+            tmp.download = fileName;
+            document.body.appendChild(tmp);
+            tmp.click();
+            document.body.removeChild(tmp);
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+            showToast(`Downloaded ${fileName}`);
+          } catch (err) {
+            showToast((err && err.message) || 'Could not generate PDF right now.');
+          } finally {
+            if (triggerBtn) {
+              delete triggerBtn.dataset.downloading;
+              triggerBtn.disabled = false;
+              triggerBtn.classList.remove('opacity-60', 'pointer-events-none');
+              triggerBtn.innerHTML = prevHtml;
+            }
+          }
+        }
+
+        async function downloadStageOrdersPdf(stage, triggerBtn) {
+          if (triggerBtn && triggerBtn.dataset.downloading === '1') return;
+          if (state.isServerSupabase) {
+            try {
+              await syncFromSupabase({ silent: true, force: true, fresh: true });
+            } catch (_) {}
+          }
+          const bucketOrders = getOrdersForBucket(state.orders || [], state.activeOrderBucket);
+          const stageOrders = getOrdersForStage(bucketOrders, stage);
+          const stageLabel =
+            stage === 'ToBePacked'
+              ? 'To be packed'
+              : stage === 'PackedReady'
+                ? 'Packed and Ready to Dispatch'
+                : stage === 'Dispatched'
+                  ? 'Dispatched'
+                  : stage;
+          const bucketLabel = getActiveBucketLabel(state.activeOrderBucket);
+          if (stageOrders.length === 0) {
+            showToast(`No orders in "${stageLabel}" stage for ${bucketLabel}`);
+            return;
+          }
+          const orderIds = stageOrders.map((o) => String(o.id || o.orderNumber || '')).filter(Boolean);
+          const dateTag = new Date().toISOString().slice(0, 10);
+          if (stage === 'ToBePacked') {
+            await downloadOrdersCustomPdf(
+              '/api/admin/orders/packing-slip-pdf',
+              {
+                orderIds,
+                bucketLabel,
+                includePicklist: stageOrders.length > 1,
+                ...(state.isServerSupabase
+                  ? {}
+                  : { orders: stageOrders, sellerTaxProfile: normalizeSellerTaxProfile(state.sellerTaxProfile) }),
+              },
+              `Packing_Slips_To_Be_Packed_${stageOrders.length}_orders_${dateTag}.pdf`,
+              triggerBtn
+            );
+          } else {
+            const includeDispatch = stage === 'Dispatched';
+            await downloadOrdersCustomPdf(
+              '/api/admin/orders/delivery-label-pdf',
+              {
+                orderIds,
+                includeDispatch,
+                bucketLabel,
+                ...(state.isServerSupabase
+                  ? {}
+                  : { orders: stageOrders, sellerTaxProfile: normalizeSellerTaxProfile(state.sellerTaxProfile) }),
+              },
+              `Tax_Invoices_4x6_${includeDispatch ? 'Dispatched' : 'Packed_Ready'}_${stageOrders.length}_orders_${dateTag}.pdf`,
+              triggerBtn
+            );
+          }
+        }
+
         function getOrderRefundDeduction(order) {
           if (!isOrderRefunded(order)) return 0;
           const subtotal = Math.max(0, Number(order && order.subtotal) || 0);
@@ -21310,16 +21476,25 @@
                 : 'stage-value block mt-1 text-xs sm:text-sm font-bold tabular-nums text-stone-700';
             }
 
+            const pdfBtn = box.querySelector('.order-stage-pdf-btn');
+            const hasPdfBtn = Boolean(pdfBtn);
+
             box.setAttribute('aria-pressed', active ? 'true' : 'false');
             box.className = active
-              ? 'order-status-filter-btn group cursor-pointer rounded-xl border-2 border-[#431067] bg-[#431067] text-white p-3 flex flex-col justify-between gap-2.5 shadow-sm transition-all'
-              : 'order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-3 flex flex-col justify-between gap-2.5 transition-all';
+              ? 'order-status-filter-btn group cursor-pointer rounded-xl border-2 border-[#431067] bg-[#431067] text-white p-2.5 sm:p-3 flex flex-col justify-between gap-2.5 min-w-0 shadow-sm transition-all'
+              : 'order-status-filter-btn group cursor-pointer rounded-xl border border-stonewarm bg-ivory hover:border-[#431067]/50 text-stone-800 p-2.5 sm:p-3 flex flex-col justify-between gap-2.5 min-w-0 transition-all';
 
             const divider = box.querySelector('.stage-divider');
             if (divider) {
-              divider.className = active
-                ? 'flex items-center justify-between gap-2 pt-2 border-t border-white/20 stage-divider'
-                : 'flex items-center justify-between gap-2 pt-2 border-t border-stonewarm/70 stage-divider';
+              if (hasPdfBtn) {
+                divider.className = active
+                  ? 'flex flex-col gap-1.5 min-w-0 pt-2 border-t border-white/20 stage-divider'
+                  : 'flex flex-col gap-1.5 min-w-0 pt-2 border-t border-stonewarm/70 stage-divider';
+              } else {
+                divider.className = active
+                  ? 'flex items-center justify-between gap-2 pt-2 border-t border-white/20 stage-divider'
+                  : 'flex items-center justify-between gap-2 pt-2 border-t border-stonewarm/70 stage-divider';
+              }
             }
 
             const sub = box.querySelector('.stage-sub');
@@ -21337,11 +21512,25 @@
                 : 'stage-hint text-[10px] font-medium uppercase tracking-wider text-stone-500';
             }
 
+            if (pdfBtn) {
+              const isShortPdf = String(pdfBtn.getAttribute('data-download-pdf') || '') === 'ToBePacked';
+              const minWClass = isShortPdf ? 'min-w-[46px]' : 'min-w-[58px]';
+              pdfBtn.className = active
+                ? `order-stage-pdf-btn flex-1 ${minWClass} inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white hover:bg-ivory text-[#431067] border border-white transition-colors`
+                : `order-stage-pdf-btn flex-1 ${minWClass} inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-[#431067] hover:bg-[#2F094B] text-white border border-[#431067] transition-colors`;
+            }
+
             const csvBtn = box.querySelector('.order-stage-csv-btn');
             if (csvBtn) {
-              csvBtn.className = active
-                ? 'order-stage-csv-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded-md bg-white/15 hover:bg-white/25 text-white border border-white/25 transition-colors'
-                : 'order-stage-csv-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors';
+              if (hasPdfBtn) {
+                csvBtn.className = active
+                  ? 'order-stage-csv-btn flex-1 min-w-[46px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white/15 hover:bg-white/25 text-white border border-white/25 transition-colors'
+                  : 'order-stage-csv-btn flex-1 min-w-[46px] inline-flex items-center justify-center gap-1 px-1.5 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors';
+              } else {
+                csvBtn.className = active
+                  ? 'order-stage-csv-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white/15 hover:bg-white/25 text-white border border-white/25 transition-colors'
+                  : 'order-stage-csv-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold whitespace-nowrap rounded-md bg-white hover:bg-sand text-[#431067] border border-stonewarm transition-colors';
+              }
             }
           });
         }
@@ -22558,7 +22747,66 @@
               packReadyActionBtn.addEventListener('click', () => moveOrderFromPackedReadyToPackQueue(order));
             }
 
+            let stageDocBtn = null;
+            if (effectiveStatus === 'ToBePacked') {
+              stageDocBtn = document.createElement('button');
+              stageDocBtn.type = 'button';
+              stageDocBtn.title = `Download Packing Slip PDF for ${order.orderNumber || order.id}`;
+              stageDocBtn.className =
+                'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-[#431067] hover:bg-[#2F094B] text-white border border-[#431067] transition-colors';
+              stageDocBtn.innerHTML = '<i class="fa-solid fa-box-archive" aria-hidden="true"></i><span>Packing Slip (PDF)</span>';
+              stageDocBtn.addEventListener('click', () => {
+                const oid = String(order.id || order.orderNumber || '');
+                const safeNum = String(order.orderNumber || oid).replace(/[^A-Za-z0-9_-]/g, '_');
+                void downloadOrdersCustomPdf(
+                  '/api/admin/orders/packing-slip-pdf',
+                  {
+                    orderIds: [oid],
+                    includePicklist: false,
+                    bucketLabel: getActiveBucketLabel(state.activeOrderBucket),
+                    ...(state.isServerSupabase
+                      ? {}
+                      : { orders: [order], sellerTaxProfile: normalizeSellerTaxProfile(state.sellerTaxProfile) }),
+                  },
+                  `Packing_Slip_${safeNum}.pdf`,
+                  stageDocBtn
+                );
+              });
+            } else if (effectiveStatus === 'PackedReady' || effectiveStatus === 'Dispatched') {
+              const includeDispatch = effectiveStatus === 'Dispatched';
+              stageDocBtn = document.createElement('button');
+              stageDocBtn.type = 'button';
+              stageDocBtn.title = includeDispatch
+                ? `Download 4×6 Thermal Tax Invoice (with Courier & AWB) for ${order.orderNumber || order.id}`
+                : `Download 4×6 Thermal Tax Invoice for ${order.orderNumber || order.id}`;
+              stageDocBtn.className =
+                'inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-[#431067] hover:bg-[#2F094B] text-white border border-[#431067] transition-colors';
+              stageDocBtn.innerHTML = includeDispatch
+                ? '<i class="fa-solid fa-receipt" aria-hidden="true"></i><span>4×6 Invoice + AWB</span>'
+                : '<i class="fa-solid fa-receipt" aria-hidden="true"></i><span>4×6 Invoice (PDF)</span>';
+              stageDocBtn.addEventListener('click', () => {
+                const oid = String(order.id || order.orderNumber || '');
+                const safeNum = String(order.orderNumber || oid).replace(/[^A-Za-z0-9_-]/g, '_');
+                void downloadOrdersCustomPdf(
+                  '/api/admin/orders/delivery-label-pdf',
+                  {
+                    orderIds: [oid],
+                    includeDispatch,
+                    bucketLabel: getActiveBucketLabel(state.activeOrderBucket),
+                    ...(state.isServerSupabase
+                      ? {}
+                      : { orders: [order], sellerTaxProfile: normalizeSellerTaxProfile(state.sellerTaxProfile) }),
+                  },
+                  `Tax_Invoice_4x6_${safeNum}.pdf`,
+                  stageDocBtn
+                );
+              });
+            }
+
             leftControls.appendChild(waChatLink);
+            if (stageDocBtn) {
+              leftControls.appendChild(stageDocBtn);
+            }
             leftControls.appendChild(invoiceLink);
             leftControls.appendChild(invoiceViewLink);
             if (creditNoteLink) {
@@ -31253,6 +31501,11 @@
               renderOrdersUI();
             });
           }
+          if (els.ordersPackingPicklistPdfBtn) {
+            els.ordersPackingPicklistPdfBtn.addEventListener('click', () => {
+              void downloadStageOrdersPdf('ToBePacked', els.ordersPackingPicklistPdfBtn);
+            });
+          }
           if (els.ordersPackingPicklistCsvBtn) {
             els.ordersPackingPicklistCsvBtn.addEventListener('click', downloadPackingPicklistCsv);
           }
@@ -33195,11 +33448,11 @@
 
           els.orderStatusFilterBtns.forEach((box) => {
             box.addEventListener('click', (e) => {
-              if (e.target.closest('.order-stage-csv-btn')) return;
+              if (e.target.closest('.order-stage-csv-btn, .order-stage-pdf-btn')) return;
               selectOrderStageFilter(box);
             });
             box.addEventListener('keydown', (e) => {
-              if (e.target.closest('.order-stage-csv-btn')) return;
+              if (e.target.closest('.order-stage-csv-btn, .order-stage-pdf-btn')) return;
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 selectOrderStageFilter(box);
@@ -33212,6 +33465,14 @@
               e.stopPropagation();
               const stage = csvBtn.getAttribute('data-download-csv') || 'ALL';
               void downloadStageOrdersCsv(stage, csvBtn);
+            });
+          });
+
+          els.orderStagePdfBtns.forEach((pdfBtn) => {
+            pdfBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              const stage = pdfBtn.getAttribute('data-download-pdf') || 'ToBePacked';
+              void downloadStageOrdersPdf(stage, pdfBtn);
             });
           });
 
