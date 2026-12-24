@@ -1600,6 +1600,7 @@
       bagAuthState.customer = null;
       bagAuthState.lastSyncedBagJson = null;
       syncStorefrontCustomerChrome(false, null);
+      if (typeof syncOrderTruckState === 'function') syncOrderTruckState(false, null);
       var wishlistSyncedCustomer = safeReadStorage(WISHLIST_SYNCED_CUSTOMER_KEY);
       var guestWishlistDirty = safeReadStorage(GUEST_WISHLIST_DIRTY_KEY) === '1';
       if (wishlistSyncedCustomer || !guestWishlistDirty) {
@@ -1668,6 +1669,7 @@
       } catch {
         // ignore
       }
+      if (typeof syncOrderTruckState === 'function') syncOrderTruckState(true, customer);
       return { authenticated: true, customer: customer, bag: cleanBag };
     };
 
@@ -1750,6 +1752,7 @@
     }
     clearWishlistState(true);
     writeLocalBagSilently([], true);
+    if (typeof syncOrderTruckState === 'function') syncOrderTruckState(false, null);
   }
 
   function sanitizeSameOriginCheckoutTarget(rawTarget) {
@@ -2210,6 +2213,8 @@
   }
 
   var STORE_FOOTER_INFO_KEY = 'neydhal_store_footer_info_v1';
+  var STORE_SOCIAL_LINKS_KEY = 'ananta_couture_social_links_v1';
+  var STORE_WHATSAPP_KEY = 'ananta_couture_whatsapp_v1';
 
   function escapeFooterHtml(str) {
     return String(str || '')
@@ -2362,6 +2367,107 @@
     container.innerHTML = htmlParts.join('');
   }
 
+  function normalizeSocialWhatsappDigits(raw) {
+    var candidate = String(raw || '').trim();
+    if (!candidate) return '';
+    var urlPhoneMatch = candidate.match(/(?:[?&]phone=|wa\.me\/)([\d+\-\s]+)/i);
+    if (urlPhoneMatch && urlPhoneMatch[1]) candidate = urlPhoneMatch[1];
+    var digits = candidate.replace(/[^\d]/g, '');
+    if (digits.indexOf('00') === 0) digits = digits.slice(2);
+    if (digits.length === 11 && digits.charAt(0) === '0') digits = digits.slice(1);
+    if (digits.length === 10) digits = '91' + digits;
+    return digits.length >= 10 && digits.length <= 15 ? digits : '';
+  }
+
+  function normalizeFooterSocialLinks(raw, fallbackWa) {
+    var obj = raw && typeof raw === 'object' ? raw : {};
+    var waDigits = normalizeSocialWhatsappDigits(obj.whatsapp || fallbackWa || '');
+    return {
+      facebook: sanitizeFooterUrl(obj.facebook),
+      instagram: sanitizeFooterUrl(obj.instagram),
+      youtube: sanitizeFooterUrl(obj.youtube),
+      gmail: sanitizeFooterEmail(obj.gmail),
+      whatsapp: waDigits,
+    };
+  }
+
+  function hasAnyFooterSocialLink(links) {
+    if (!links || typeof links !== 'object') return false;
+    return Boolean(links.youtube || links.instagram || links.facebook || links.gmail || links.whatsapp);
+  }
+
+  function readLocalSocialLinks() {
+    var rawSocial = safeReadStorage(STORE_SOCIAL_LINKS_KEY);
+    var savedWa = safeReadStorage(STORE_WHATSAPP_KEY);
+    var parsed = {};
+    if (rawSocial) {
+      try {
+        parsed = JSON.parse(rawSocial) || {};
+      } catch {
+        parsed = {};
+      }
+    }
+    return normalizeFooterSocialLinks(parsed, savedWa);
+  }
+
+  function renderFooterSocialLinks(overrideSocialLinks, onlyIfEmpty) {
+    var container = document.getElementById('footer-social-links');
+    if (!container) return;
+    if (onlyIfEmpty && container.children && container.children.length > 0) return;
+    var s = overrideSocialLinks
+      ? normalizeFooterSocialLinks(overrideSocialLinks, safeReadStorage(STORE_WHATSAPP_KEY))
+      : readLocalSocialLinks();
+    var items = [
+      { label: 'YouTube', icon: 'fa-brands fa-youtube', href: s.youtube, external: true, title: s.youtube ? 'YouTube: ' + s.youtube : 'YouTube (Configure in Admin Settings)' },
+      { label: 'Instagram', icon: 'fa-brands fa-instagram', href: s.instagram, external: true, title: s.instagram ? 'Instagram: ' + s.instagram : 'Instagram (Configure in Admin Settings)' },
+      { label: 'Facebook', icon: 'fa-brands fa-facebook-f', href: s.facebook, external: true, title: s.facebook ? 'Facebook: ' + s.facebook : 'Facebook (Configure in Admin Settings)' },
+      { label: 'Gmail', icon: 'fa-solid fa-envelope', href: s.gmail ? 'mailto:' + s.gmail : '', external: false, title: s.gmail ? 'Email: ' + s.gmail : 'Gmail (Configure in Admin Settings)' },
+      { label: 'WhatsApp', icon: 'fa-brands fa-whatsapp', href: s.whatsapp ? 'https://wa.me/' + s.whatsapp : '', external: true, title: s.whatsapp ? 'WhatsApp: +' + s.whatsapp : 'WhatsApp (Configure in Admin Settings)' },
+    ];
+    container.innerHTML = '';
+    items.forEach(function (item) {
+      if (item.href) {
+        var a = document.createElement('a');
+        a.href = item.href;
+        if (item.external) {
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+        }
+        a.setAttribute('aria-label', item.label);
+        a.title = item.title;
+        a.className =
+          'w-8 h-8 rounded-full inline-flex items-center justify-center bg-white/15 hover:bg-gold-soft text-white hover:text-[#431067] border border-white/30 hover:border-gold-soft shadow-sm transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-soft';
+        a.innerHTML = '<i class="' + item.icon + ' text-xs" aria-hidden="true"></i>';
+        container.appendChild(a);
+      } else {
+        var span = document.createElement('span');
+        span.setAttribute('aria-label', item.label + ' not configured');
+        span.title = item.title;
+        span.className =
+          'w-8 h-8 rounded-full inline-flex items-center justify-center bg-white/5 text-white/45 border border-white/15 cursor-default';
+        span.innerHTML = '<i class="' + item.icon + ' text-xs" aria-hidden="true"></i>';
+        container.appendChild(span);
+      }
+    });
+  }
+
+  function setAndRenderFooterSocialLinks(rawSocialLinks, authoritative) {
+    var normalized = normalizeFooterSocialLinks(rawSocialLinks, '');
+    if (hasAnyFooterSocialLink(normalized) || authoritative) {
+      safeWriteStorage(STORE_SOCIAL_LINKS_KEY, JSON.stringify(normalized));
+      if (normalized.whatsapp) {
+        safeWriteStorage(STORE_WHATSAPP_KEY, normalized.whatsapp);
+      }
+      renderFooterSocialLinks(normalized, false);
+      try {
+        window.dispatchEvent(new CustomEvent('nc:store-event'));
+      } catch (_) {}
+      return normalized;
+    }
+    renderFooterSocialLinks(null, true);
+    return readLocalSocialLinks();
+  }
+
   function setAndRenderFooterInfo(rawInfo) {
     var normalized = normalizeFooterInfo(rawInfo);
     safeWriteStorage(STORE_FOOTER_INFO_KEY, JSON.stringify(normalized));
@@ -2382,6 +2488,11 @@
         if (data && data.storeFooterInfo) {
           setAndRenderFooterInfo(data.storeFooterInfo);
         }
+        if (data && data.socialLinks && typeof data.socialLinks === 'object') {
+          setAndRenderFooterSocialLinks(data.socialLinks, Boolean(data.supabaseConfigured));
+        } else {
+          renderFooterSocialLinks(null, true);
+        }
       })
       .catch(function () {})
       .finally(function () {
@@ -2392,14 +2503,17 @@
 
   if (syncBc) {
     syncBc.addEventListener('message', function (ev) {
-      if (ev && ev.data && ev.data.type === 'CATALOG_UPDATED') {
+      if (ev && ev.data && (ev.data.type === 'CATALOG_UPDATED' || ev.data.type === 'STORE_DATA_UPDATED')) {
         refreshFooterInfoFromServer();
       }
     });
   }
   window.addEventListener('storage', function (ev) {
-    if (ev && ev.key === STORE_FOOTER_INFO_KEY) {
+    if (!ev) return;
+    if (ev.key === STORE_FOOTER_INFO_KEY) {
       renderStoreFooterInfo();
+    } else if (ev.key === STORE_SOCIAL_LINKS_KEY || ev.key === STORE_WHATSAPP_KEY) {
+      renderFooterSocialLinks(null, false);
     }
   });
 
@@ -2407,6 +2521,9 @@
     getInfo: readLocalFooterInfo,
     setInfo: setAndRenderFooterInfo,
     render: renderStoreFooterInfo,
+    getSocialLinks: readLocalSocialLinks,
+    setSocialLinks: setAndRenderFooterSocialLinks,
+    renderSocialLinks: renderFooterSocialLinks,
     refresh: refreshFooterInfoFromServer,
   };
 
@@ -2686,6 +2803,476 @@
     setTimeout(populateMenu, 1800);
   }
 
+  var MY_ORDERS_STORAGE_KEY = 'neydhal_customer_orders_v1';
+  var ORDER_TRUCK_UNTIL_KEY = 'neydhal_order_truck_until_v1';
+  var ORDER_TRUCK_DURATION_MS = 30000;
+  var orderTruckFetchInFlight = null;
+  var orderTruckLastFetchedCustomerId = '';
+  var orderTruckStopTimer = null;
+
+  function injectOrderTruckStyles() {
+    if (document.getElementById('nc-order-truck-styles')) return;
+    var style = document.createElement('style');
+    style.id = 'nc-order-truck-styles';
+    style.textContent = [
+      /* Shared frameless truck stage */
+      '.nc-order-truck-stage {',
+      '  position: absolute;',
+      '  overflow: hidden;',
+      '  pointer-events: none;',
+      '  background: transparent;',
+      '  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 82%, transparent 100%);',
+      '  mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 82%, transparent 100%);',
+      '}',
+      '.nc-order-truck-mover {',
+      '  position: absolute;',
+      '  left: 0;',
+      '  top: 50%;',
+      '  margin-top: -9px;',
+      '  display: inline-flex;',
+      '  align-items: flex-end;',
+      '  will-change: transform;',
+      '  animation: nc-truck-drive 2.4s linear infinite;',
+      '}',
+      '.nc-order-truck-svg {',
+      '  display: block;',
+      '  width: 26px;',
+      '  height: 17px;',
+      '  animation: nc-truck-bounce 0.34s ease-in-out infinite alternate;',
+      '}',
+      '.nc-truck-smoke-wrap {',
+      '  position: relative;',
+      '  width: 14px;',
+      '  height: 14px;',
+      '  margin-right: -3px;',
+      '  margin-bottom: 1px;',
+      '  pointer-events: none;',
+      '}',
+      '.nc-truck-smoke {',
+      '  position: absolute;',
+      '  right: 1px;',
+      '  bottom: 2px;',
+      '  width: 5px;',
+      '  height: 5px;',
+      '  border-radius: 9999px;',
+      '  opacity: 0;',
+      '  animation: nc-truck-smoke-puff 0.9s ease-out infinite;',
+      '}',
+      '.nc-truck-smoke:nth-child(2) { animation-delay: 0.26s; width: 6px; height: 6px; }',
+      '.nc-truck-smoke:nth-child(3) { animation-delay: 0.52s; width: 4.5px; height: 4.5px; }',
+
+      /* 1) Mobile & Tablet Bottom Navigation Bar (< 1024px) */
+      '#mobile-bottom-nav a.nc-order-truck-active > span:first-of-type {',
+      '  position: relative !important;',
+      '  overflow: visible !important;',
+      '  background: transparent !important;',
+      '  box-shadow: none !important;',
+      '  border: 0 !important;',
+      '  border-radius: 0 !important;',
+      '}',
+      '#mobile-bottom-nav a.nc-order-truck-active > span:first-of-type > i {',
+      '  opacity: 0 !important;',
+      '  pointer-events: none;',
+      '}',
+      '#mobile-bottom-nav .nc-order-truck-stage {',
+      '  left: 50%;',
+      '  transform: translateX(-50%);',
+      '  top: -2px;',
+      '  bottom: -1px;',
+      '  width: 68px;',
+      '  color: #431067;',
+      '}',
+      '#mobile-bottom-nav .nc-truck-smoke {',
+      '  background: rgba(112, 92, 128, 0.58);',
+      '}',
+
+      /* 2) Desktop & Ultra-Wide Header Nav (>= 1280px) */
+      'header nav a.nc-order-truck-active {',
+      '  position: relative !important;',
+      '  overflow: visible !important;',
+      '}',
+      'header nav a.nc-order-truck-active .nc-order-truck-stage {',
+      '  left: -10px;',
+      '  right: -10px;',
+      '  top: -20px;',
+      '  height: 22px;',
+      '  color: #E3C17D;',
+      '}',
+      'header nav a.nc-order-truck-active .nc-order-truck-mover {',
+      '  animation-name: nc-truck-drive-wide;',
+      '  animation-duration: 2.8s;',
+      '}',
+      'header nav a.nc-order-truck-active .nc-order-truck-svg {',
+      '  width: 28px;',
+      '  height: 18px;',
+      '}',
+      'header nav a.nc-order-truck-active .nc-truck-smoke {',
+      '  background: rgba(255, 248, 232, 0.88);',
+      '}',
+      'header nav a.nc-order-truck-active .nc-order-truck-stripe {',
+      '  fill: #431067;',
+      '  opacity: 0.72;',
+      '}',
+      'header nav a.nc-order-truck-active .nc-order-truck-window {',
+      '  fill: #2F094B;',
+      '  opacity: 0.85;',
+      '}',
+
+      /* 3) Landscape Tablet Gap (1024px - 1279.98px) — above the Menu button */
+      '#nc-header-menu-btn .nc-order-truck-stage {',
+      '  display: none;',
+      '}',
+      '@media (min-width: 1024px) and (max-width: 1279.98px) {',
+      '  #nc-header-menu-btn.nc-order-truck-active {',
+      '    position: relative !important;',
+      '    overflow: visible !important;',
+      '  }',
+      '  #nc-header-menu-btn.nc-order-truck-active .nc-order-truck-stage {',
+      '    display: block;',
+      '    left: -14px;',
+      '    width: 64px;',
+      '    top: -19px;',
+      '    height: 20px;',
+      '    color: #E3C17D;',
+      '  }',
+      '  #nc-header-menu-btn.nc-order-truck-active .nc-truck-smoke {',
+      '    background: rgba(255, 248, 232, 0.88);',
+      '  }',
+      '  #nc-header-menu-btn.nc-order-truck-active .nc-order-truck-stripe {',
+      '    fill: #431067;',
+      '    opacity: 0.72;',
+      '  }',
+      '  #nc-header-menu-btn.nc-order-truck-active .nc-order-truck-window {',
+      '    fill: #2F094B;',
+      '    opacity: 0.85;',
+      '  }',
+      '}',
+
+      /* 4) Slide-out Navigation Drawer (My Orders row) */
+      '#nc-nav-drawer a.nc-order-truck-active {',
+      '  position: relative !important;',
+      '  overflow: hidden !important;',
+      '}',
+      '#nc-nav-drawer a.nc-order-truck-active .nc-order-truck-stage {',
+      '  right: 10px;',
+      '  top: 50%;',
+      '  transform: translateY(-50%);',
+      '  width: 78px;',
+      '  height: 24px;',
+      '  color: #431067;',
+      '}',
+      '#nc-nav-drawer a.nc-order-truck-active .nc-truck-smoke {',
+      '  background: rgba(112, 92, 128, 0.58);',
+      '}',
+      '#nc-nav-drawer a.nc-order-truck-active .nc-order-truck-mover {',
+      '  animation-name: nc-truck-drive-drawer;',
+      '  animation-duration: 2.6s;',
+      '}',
+
+      '@keyframes nc-truck-drive {',
+      '  0% { transform: translateX(-38px); }',
+      '  100% { transform: translateX(74px); }',
+      '}',
+      '@keyframes nc-truck-drive-wide {',
+      '  0% { transform: translateX(-42px); }',
+      '  100% { transform: translateX(126px); }',
+      '}',
+      '@keyframes nc-truck-drive-drawer {',
+      '  0% { transform: translateX(-42px); }',
+      '  100% { transform: translateX(88px); }',
+      '}',
+      '@keyframes nc-truck-bounce {',
+      '  0% { transform: translateY(0px); }',
+      '  100% { transform: translateY(-0.9px); }',
+      '}',
+      '@keyframes nc-truck-smoke-puff {',
+      '  0% { opacity: 0; transform: translate(0px, 0px) scale(0.45); }',
+      '  22% { opacity: 0.85; transform: translate(-2.5px, -1.5px) scale(0.8); }',
+      '  100% { opacity: 0; transform: translate(-11px, -7px) scale(1.65); }',
+      '}',
+      '@media (prefers-reduced-motion: reduce) {',
+      '  .nc-order-truck-stage { -webkit-mask-image: none; mask-image: none; }',
+      '  .nc-order-truck-mover { animation: none !important; left: 50%; transform: translateX(-56%) !important; }',
+      '  .nc-order-truck-svg, .nc-truck-smoke { animation: none !important; }',
+      '  .nc-truck-smoke { opacity: 0.45; }',
+      '}',
+    ].join('\n');
+    document.head.appendChild(style);
+  }
+
+  function isActiveOrderRecord(order) {
+    if (!order || typeof order !== 'object') return false;
+    if (!order.orderNumber && !order.id) return false;
+    var status = String(order.orderStatus || order.status || 'New').trim().toLowerCase();
+    if (
+      status.indexOf('cancel') !== -1 ||
+      status.indexOf('refund') !== -1 ||
+      status.indexOf('deliver') !== -1 ||
+      status.indexOf('closed') !== -1 ||
+      status.indexOf('complet') !== -1 ||
+      status.indexOf('return') !== -1
+    ) {
+      return false;
+    }
+    var tracking = order.shipmentTracking || order.dispatchDetails || null;
+    if (tracking && tracking.isDelivered === true) return false;
+    var trackStatus = String((tracking && (tracking.currentStatus || tracking.deliveryStatus)) || '').toLowerCase();
+    if (trackStatus.indexOf('delivered') !== -1) return false;
+    return true;
+  }
+
+  function readStoredCustomerOrdersForTruck(expectedCustomerId) {
+    var raw = safeReadStorage(MY_ORDERS_STORAGE_KEY);
+    if (!raw) return [];
+    var parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+    var targetCid = String(expectedCustomerId || safeReadStorage(BAG_SYNCED_CUSTOMER_KEY) || '').trim();
+    if (!targetCid) return [];
+    if (Array.isArray(parsed)) {
+      return parsed.filter(function (o) {
+        return o && String(o.customerId || '').trim() === targetCid;
+      });
+    }
+    if (parsed && typeof parsed === 'object' && String(parsed.customerId || '').trim() === targetCid && Array.isArray(parsed.orders)) {
+      return parsed.orders;
+    }
+    return [];
+  }
+
+  function readTruckUntilMs() {
+    var raw = safeReadStorage(ORDER_TRUCK_UNTIL_KEY);
+    var n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function getLatestActiveOrderUntilMs(orders) {
+    var list = Array.isArray(orders) ? orders : [];
+    var latestUntil = 0;
+    for (var i = 0; i < list.length; i += 1) {
+      var o = list[i];
+      if (!isActiveOrderRecord(o)) continue;
+      var ts =
+        Date.parse(o.savedAt || '') ||
+        Date.parse(o.createdAt || '') ||
+        Date.parse(o.paidAt || '') ||
+        0;
+      if (ts > 0) {
+        var candidateUntil = ts + ORDER_TRUCK_DURATION_MS;
+        if (candidateUntil > latestUntil) latestUntil = candidateUntil;
+      }
+    }
+    return latestUntil;
+  }
+
+  function getRemainingOrderTruckMs(expectedCustomerId, overrideOrders) {
+    var now = Date.now();
+    var explicitUntil = readTruckUntilMs();
+    var orderList = overrideOrders || readStoredCustomerOrdersForTruck(expectedCustomerId);
+    var orderUntil = getLatestActiveOrderUntilMs(orderList);
+    var bestUntil = Math.max(explicitUntil, orderUntil);
+    var remaining = bestUntil - now;
+    if (remaining <= 0) return 0;
+    return Math.min(remaining, ORDER_TRUCK_DURATION_MS);
+  }
+
+  function checkHasActiveOrder(expectedCustomerId) {
+    var list = readStoredCustomerOrdersForTruck(expectedCustomerId);
+    for (var i = 0; i < list.length; i += 1) {
+      if (isActiveOrderRecord(list[i])) return true;
+    }
+    return false;
+  }
+
+  function buildOrderTruckStageElement() {
+    var stage = document.createElement('span');
+    stage.className = 'nc-order-truck-stage';
+    stage.setAttribute('aria-hidden', 'true');
+    stage.innerHTML =
+      '<span class="nc-order-truck-mover">' +
+        '<span class="nc-truck-smoke-wrap">' +
+          '<span class="nc-truck-smoke"></span>' +
+          '<span class="nc-truck-smoke"></span>' +
+          '<span class="nc-truck-smoke"></span>' +
+        '</span>' +
+        '<svg class="nc-order-truck-svg" viewBox="0 0 28 18" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+          '<rect x="1.5" y="6.8" width="2" height="1.6" rx="0.5" fill="currentColor" opacity="0.85"/>' +
+          '<rect x="3" y="2.5" width="14" height="9.8" rx="1.6" fill="currentColor"/>' +
+          '<rect class="nc-order-truck-stripe" x="4.5" y="5.6" width="11" height="1.5" rx="0.6" fill="#FAF7FC" opacity="0.65"/>' +
+          '<path d="M17 5.6H21.2C21.8 5.6 22.35 5.95 22.62 6.48L24.2 9.5C24.33 9.75 24.4 10.03 24.4 10.31V11.3C24.4 11.85 23.95 12.3 23.4 12.3H17V5.6Z" fill="currentColor"/>' +
+          '<path class="nc-order-truck-window" d="M18.4 6.9H21C21.35 6.9 21.66 7.1 21.82 7.4L22.9 9.4H18.4V6.9Z" fill="#FAF7FC" opacity="0.85"/>' +
+          '<circle cx="8.2" cy="13.1" r="2.5" fill="#1B1224"/>' +
+          '<circle cx="8.2" cy="13.1" r="1.05" fill="#E3C17D"/>' +
+          '<circle cx="20.4" cy="13.1" r="2.5" fill="#1B1224"/>' +
+          '<circle cx="20.4" cy="13.1" r="1.05" fill="#E3C17D"/>' +
+        '</svg>' +
+      '</span>';
+    return stage;
+  }
+
+  function clearOrderTruckStopTimer() {
+    if (orderTruckStopTimer) {
+      clearTimeout(orderTruckStopTimer);
+      orderTruckStopTimer = null;
+    }
+  }
+
+  function toggleOrderTruckOnElement(el, mountParent, active) {
+    if (!el || !mountParent) return;
+    var existing = mountParent.querySelector('.nc-order-truck-stage');
+    if (active) {
+      el.classList.add('nc-order-truck-active');
+      el.setAttribute('data-active-order', 'true');
+      if (!existing) {
+        mountParent.appendChild(buildOrderTruckStageElement());
+      }
+    } else {
+      el.classList.remove('nc-order-truck-active');
+      el.removeAttribute('data-active-order');
+      if (existing) existing.remove();
+    }
+  }
+
+  function applyOrderTruckAnimation(remainingMs) {
+    clearOrderTruckStopTimer();
+    var ms = Number(remainingMs) || 0;
+    var active = ms > 0;
+    if (active) injectOrderTruckStyles();
+
+    // 1) Mobile & tablet bottom nav
+    var mobileNav = document.getElementById('mobile-bottom-nav');
+    if (mobileNav) {
+      var mobileLinks = mobileNav.querySelectorAll('a[href="my-orders.html"], a[href="/my-orders.html"]');
+      for (var i = 0; i < mobileLinks.length; i += 1) {
+        var mLink = mobileLinks[i];
+        var pill = mLink.querySelector('span:first-of-type');
+        toggleOrderTruckOnElement(mLink, pill || mLink, active);
+      }
+    }
+
+    // 2) Desktop & ultra-wide header primary nav
+    var headerNavLinks = document.querySelectorAll('header nav a[href="my-orders.html"], header nav a[href="/my-orders.html"]');
+    for (var j = 0; j < headerNavLinks.length; j += 1) {
+      toggleOrderTruckOnElement(headerNavLinks[j], headerNavLinks[j], active);
+    }
+
+    // 3) Landscape tablet (1024px - 1279px) menu button indicator
+    var menuBtn = document.getElementById('nc-header-menu-btn');
+    if (menuBtn) {
+      toggleOrderTruckOnElement(menuBtn, menuBtn, active);
+    }
+
+    // 4) Slide-out navigation drawer My Orders row
+    var drawerLinks = document.querySelectorAll('#nc-nav-drawer a[href="my-orders.html"], #nc-nav-drawer a[href="/my-orders.html"]');
+    for (var k = 0; k < drawerLinks.length; k += 1) {
+      toggleOrderTruckOnElement(drawerLinks[k], drawerLinks[k], active);
+    }
+
+    if (active) {
+      orderTruckStopTimer = setTimeout(function () {
+        safeRemoveStorage(ORDER_TRUCK_UNTIL_KEY);
+        applyOrderTruckAnimation(0);
+      }, ms);
+    } else if (readTruckUntilMs() > 0 && readTruckUntilMs() <= Date.now()) {
+      safeRemoveStorage(ORDER_TRUCK_UNTIL_KEY);
+    }
+  }
+
+  function triggerOrderTruckWindow() {
+    safeWriteStorage(ORDER_TRUCK_UNTIL_KEY, String(Date.now() + ORDER_TRUCK_DURATION_MS));
+    applyOrderTruckAnimation(ORDER_TRUCK_DURATION_MS);
+  }
+
+  function fetchAndSyncCustomerOrdersForTruck(customerId) {
+    var cid = String(customerId || '').trim();
+    if (!cid || orderTruckFetchInFlight) return Promise.resolve();
+    orderTruckLastFetchedCustomerId = cid;
+    orderTruckFetchInFlight = fetch('/api/customer/orders', {
+      credentials: 'include',
+      cache: 'no-store',
+    })
+      .then(function (res) {
+        if (!res || !res.ok) return null;
+        return res.json().catch(function () {
+          return null;
+        });
+      })
+      .then(function (data) {
+        if (!data || !Array.isArray(data.orders)) return;
+        safeWriteStorage(
+          MY_ORDERS_STORAGE_KEY,
+          JSON.stringify({
+            customerId: cid,
+            orders: data.orders.slice(0, 50),
+          })
+        );
+        applyOrderTruckAnimation(getRemainingOrderTruckMs(cid, data.orders));
+      })
+      .catch(function () {})
+      .finally(function () {
+        orderTruckFetchInFlight = null;
+      });
+    return orderTruckFetchInFlight;
+  }
+
+  function syncOrderTruckState(isAuthed, customer) {
+    if (!isAuthed || !customer || !customer.id) {
+      orderTruckLastFetchedCustomerId = '';
+      safeRemoveStorage(ORDER_TRUCK_UNTIL_KEY);
+      applyOrderTruckAnimation(0);
+      return;
+    }
+    var cid = String(customer.id).trim();
+    applyOrderTruckAnimation(getRemainingOrderTruckMs(cid));
+    if (orderTruckLastFetchedCustomerId !== cid) {
+      fetchAndSyncCustomerOrdersForTruck(cid);
+    }
+  }
+
+  function refreshOrderTruckIndicator(forceFetch) {
+    var cid =
+      (bagAuthState && bagAuthState.authenticated && bagAuthState.customer && bagAuthState.customer.id) ||
+      safeReadStorage(BAG_SYNCED_CUSTOMER_KEY) ||
+      '';
+    if (!cid && readTruckUntilMs() <= Date.now()) {
+      applyOrderTruckAnimation(0);
+      return;
+    }
+    applyOrderTruckAnimation(getRemainingOrderTruckMs(cid));
+    if (forceFetch && bagAuthState && bagAuthState.authenticated && bagAuthState.customer && bagAuthState.customer.id) {
+      fetchAndSyncCustomerOrdersForTruck(bagAuthState.customer.id);
+    }
+  }
+
+  if (syncBc) {
+    syncBc.addEventListener('message', function (ev) {
+      if (ev && ev.data && ev.data.type === 'ORDERS_UPDATED') {
+        if (ev.data.order && isActiveOrderRecord(ev.data.order)) {
+          triggerOrderTruckWindow();
+        } else {
+          refreshOrderTruckIndicator(true);
+        }
+      }
+    });
+  }
+  window.addEventListener('storage', function (ev) {
+    if (ev && (ev.key === MY_ORDERS_STORAGE_KEY || ev.key === ORDER_TRUCK_UNTIL_KEY)) {
+      refreshOrderTruckIndicator(false);
+    }
+  });
+  window.addEventListener('nc:order-placed', function () {
+    triggerOrderTruckWindow();
+  });
+
+  window.NeydhalOrderTruck = {
+    refresh: refreshOrderTruckIndicator,
+    trigger: triggerOrderTruckWindow,
+    hasActiveOrder: checkHasActiveOrder,
+  };
+
   window.ncCardImageUrl = function (rawUrl) {
     var s = String(rawUrl || '').trim();
     if (!s || s.indexOf('--full.') === -1) return s;
@@ -2700,7 +3287,9 @@
       syncAccountBag();
       initBagOpenCelebrationObserver();
       renderStoreFooterInfo();
+      renderFooterSocialLinks(null, true);
       refreshFooterInfoFromServer();
+      refreshOrderTruckIndicator(false);
       initFloatingScrollButtons();
       initFloatingSocialButton();
     });
@@ -2708,7 +3297,9 @@
     syncAccountBag();
     initBagOpenCelebrationObserver();
     renderStoreFooterInfo();
+    renderFooterSocialLinks(null, true);
     refreshFooterInfoFromServer();
+    refreshOrderTruckIndicator(false);
     initFloatingScrollButtons();
     initFloatingSocialButton();
   }

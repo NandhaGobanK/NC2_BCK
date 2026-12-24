@@ -18631,6 +18631,7 @@ export function createApiApp(): express.Express {
       res.setHeader('Cache-Control', 'no-cache');
       if (storeBootstrapCache?.data?.settings?.storeFooterInfo) {
         res.json({
+          supabaseConfigured: Boolean(supabaseAdmin),
           storeFooterInfo: storeBootstrapCache.data.settings.storeFooterInfo,
           socialLinks: storeBootstrapCache.data.settings.socialLinks || null,
         });
@@ -18638,6 +18639,7 @@ export function createApiApp(): express.Express {
       }
       if (!supabaseAdmin) {
         res.json({
+          supabaseConfigured: false,
           storeFooterInfo: readStoreFooterInfoFallbackFile(),
           socialLinks: sanitizeSocialLinks(readSocialLinksFallbackFile()),
         });
@@ -18645,11 +18647,13 @@ export function createApiApp(): express.Express {
       }
       const entry = await fetchAndBuildStoreBootstrap(false);
       res.json({
+        supabaseConfigured: true,
         storeFooterInfo: entry.data.settings?.storeFooterInfo || readStoreFooterInfoFallbackFile(),
         socialLinks: entry.data.settings?.socialLinks || null,
       });
     } catch {
       res.json({
+        supabaseConfigured: Boolean(supabaseAdmin),
         storeFooterInfo: readStoreFooterInfoFallbackFile(),
         socialLinks: sanitizeSocialLinks(readSocialLinksFallbackFile()),
       });
@@ -18661,28 +18665,36 @@ export function createApiApp(): express.Express {
       res.setHeader('Cache-Control', 'no-cache');
       if (storeBootstrapCache?.data?.settings?.storePolicies) {
         res.json({
+          supabaseConfigured: Boolean(supabaseAdmin),
           storePolicies: storeBootstrapCache.data.settings.storePolicies,
           storeFooterInfo:
             storeBootstrapCache.data.settings.storeFooterInfo || readStoreFooterInfoFallbackFile(),
+          socialLinks: storeBootstrapCache.data.settings.socialLinks || null,
         });
         return;
       }
       if (!supabaseAdmin) {
         res.json({
+          supabaseConfigured: false,
           storePolicies: readStorePoliciesFallbackFile(),
           storeFooterInfo: readStoreFooterInfoFallbackFile(),
+          socialLinks: sanitizeSocialLinks(readSocialLinksFallbackFile()),
         });
         return;
       }
       const entry = await fetchAndBuildStoreBootstrap(false);
       res.json({
+        supabaseConfigured: true,
         storePolicies: entry.data.settings?.storePolicies || readStorePoliciesFallbackFile(),
         storeFooterInfo: entry.data.settings?.storeFooterInfo || readStoreFooterInfoFallbackFile(),
+        socialLinks: entry.data.settings?.socialLinks || null,
       });
     } catch {
       res.json({
+        supabaseConfigured: Boolean(supabaseAdmin),
         storePolicies: readStorePoliciesFallbackFile(),
         storeFooterInfo: readStoreFooterInfoFallbackFile(),
+        socialLinks: sanitizeSocialLinks(readSocialLinksFallbackFile()),
       });
     }
   });
@@ -21031,6 +21043,7 @@ export function createApiApp(): express.Express {
       const packagingCharges = extractPackagingChargesFromSettingsRow(settingsRow);
       const packagingCharge = computePackagingChargeAmount(packagingCharges, totalUnits);
       const combinedDeliveryPackaging = Number((deliveryCharge + packagingCharge).toFixed(2));
+
       const gstBreakdown = calculateGstOrderBreakdown({
         items: validatedItems.map((vi) => ({
           productId: String(vi.productId || ''),

@@ -280,17 +280,6 @@
             >0</span>
           </a>
           <a
-            id="header-back-btn"
-            href="search.html"
-            aria-label="Continue Shopping"
-            title="Continue Shopping"
-            class="inline-flex items-center justify-center gap-1.5 sm:gap-2 w-8 h-8 sm:w-9 sm:h-9 md:w-auto md:px-3 lg:px-4 text-xs lg:text-sm font-semibold text-[#431067] bg-white hover:bg-sand rounded-lg border border-gold-soft/60 shadow-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-soft focus-visible:ring-offset-2 focus-visible:ring-offset-[#431067]"
-          >
-            <i class="fa-solid fa-arrow-left text-[#431067] text-xs" aria-hidden="true"></i>
-            <span class="hidden md:inline lg:hidden">Shop</span>
-            <span class="hidden lg:inline">Continue Shopping</span>
-          </a>
-          <a
             href="customer-login.html"
             id="header-account-btn"
             aria-label="Login"
@@ -867,6 +856,7 @@
               <a href="/policies.html?tab=returns" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Return &amp; Refund Policy</a>
               <a href="/policies.html?tab=shipping" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Shipping Policy</a>
               <a href="/policies.html?tab=privacy" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Privacy Policy</a>
+              <a href="/account-deletion.html" class="min-[360px]:col-span-2 md:col-span-1 py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Account &amp; Data Deletion</a>
             </div>
           </nav>
           <button
@@ -2055,7 +2045,8 @@
           try {
             const resp = await fetch('/api/store/gst/calculate', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              headers: getCustomerAuthHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({
                 deliveryState: selectedState,
                 customerGstin: '',
@@ -2547,6 +2538,11 @@
                     orders: cleanedList.slice(0, 50),
                   })
                 );
+                if (window.NeydhalOrderTruck && typeof window.NeydhalOrderTruck.trigger === 'function') {
+                  window.NeydhalOrderTruck.trigger();
+                } else if (window.NeydhalOrderTruck && typeof window.NeydhalOrderTruck.refresh === 'function') {
+                  window.NeydhalOrderTruck.refresh(false);
+                }
               }
             } catch (_) {}
           }

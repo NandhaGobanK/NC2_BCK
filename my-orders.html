@@ -672,6 +672,7 @@
               <a href="/policies.html?tab=returns" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Return &amp; Refund Policy</a>
               <a href="/policies.html?tab=shipping" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Shipping Policy</a>
               <a href="/policies.html?tab=privacy" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Privacy Policy</a>
+              <a href="/account-deletion.html" class="min-[360px]:col-span-2 md:col-span-1 py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Account &amp; Data Deletion</a>
             </div>
           </nav>
           <button
@@ -1137,6 +1138,9 @@
           try {
             if (!state.isAuthenticated || !state.authenticatedCustomerId) {
               localStorage.removeItem(STORAGE_KEYS.MY_ORDERS);
+              if (window.NeydhalOrderTruck && typeof window.NeydhalOrderTruck.refresh === 'function') {
+                window.NeydhalOrderTruck.refresh(false);
+              }
               return;
             }
             const persistableOrders = (orders || []).filter((o) => o && !o.trackingOnly);
@@ -1147,6 +1151,9 @@
                 orders: persistableOrders.slice(0, 50),
               })
             );
+            if (window.NeydhalOrderTruck && typeof window.NeydhalOrderTruck.refresh === 'function') {
+              window.NeydhalOrderTruck.refresh(false);
+            }
           } catch (_) {}
         }
 
@@ -2605,33 +2612,39 @@
           if (!els.footerSocialLinks) return;
           const s = state.socialLinks || {};
           const waNum = sanitizePhone(s.whatsapp || state.whatsappNumber || DEFAULT_WHATSAPP_NUMBER);
+          const ytUrl = sanitizeSafeHttpUrl(s.youtube);
+          const igUrl = sanitizeSafeHttpUrl(s.instagram);
+          const fbUrl = sanitizeSafeHttpUrl(s.facebook);
+          const gmailAddr = sanitizeEmail(s.gmail);
           const items = [
-            { label: 'Facebook', icon: 'fa-brands fa-facebook-f', href: sanitizeSafeHttpUrl(s.facebook), external: true },
-            { label: 'Instagram', icon: 'fa-brands fa-instagram', href: sanitizeSafeHttpUrl(s.instagram), external: true },
-            { label: 'YouTube', icon: 'fa-brands fa-youtube', href: sanitizeSafeHttpUrl(s.youtube), external: true },
-            { label: 'Gmail', icon: 'fa-solid fa-envelope', href: sanitizeEmail(s.gmail) ? `mailto:${sanitizeEmail(s.gmail)}` : '', external: false },
-            { label: 'WhatsApp', icon: 'fa-brands fa-whatsapp', href: waNum ? `https://wa.me/${waNum}` : '', external: true },
+            { label: 'YouTube', icon: 'fa-brands fa-youtube', href: ytUrl, external: true, title: ytUrl ? `YouTube: ${ytUrl}` : 'YouTube (Configure in Admin Settings)' },
+            { label: 'Instagram', icon: 'fa-brands fa-instagram', href: igUrl, external: true, title: igUrl ? `Instagram: ${igUrl}` : 'Instagram (Configure in Admin Settings)' },
+            { label: 'Facebook', icon: 'fa-brands fa-facebook-f', href: fbUrl, external: true, title: fbUrl ? `Facebook: ${fbUrl}` : 'Facebook (Configure in Admin Settings)' },
+            { label: 'Gmail', icon: 'fa-solid fa-envelope', href: gmailAddr ? `mailto:${gmailAddr}` : '', external: false, title: gmailAddr ? `Email: ${gmailAddr}` : 'Gmail (Configure in Admin Settings)' },
+            { label: 'WhatsApp', icon: 'fa-brands fa-whatsapp', href: waNum ? `https://wa.me/${waNum}` : '', external: true, title: waNum ? `WhatsApp: +${waNum}` : 'WhatsApp (Configure in Admin Settings)' },
           ];
           els.footerSocialLinks.innerHTML = '';
           items.forEach((item) => {
             if (item.href) {
               const a = document.createElement('a');
               a.href = item.href;
-              a.ariaLabel = item.label;
+              a.setAttribute('aria-label', item.label);
+              a.title = item.title;
               if (item.external) {
                 a.target = '_blank';
                 a.rel = 'noopener noreferrer';
               }
               a.className =
-                'w-9 h-9 rounded-full inline-flex items-center justify-center bg-white/10 hover:bg-white text-white hover:text-[#431067] border border-white/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-soft';
-              a.innerHTML = `<i class="${item.icon} text-sm" aria-hidden="true"></i>`;
+                'w-8 h-8 rounded-full inline-flex items-center justify-center bg-white/15 hover:bg-gold-soft text-white hover:text-[#431067] border border-white/30 hover:border-gold-soft shadow-sm transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-soft';
+              a.innerHTML = `<i class="${item.icon} text-xs" aria-hidden="true"></i>`;
               els.footerSocialLinks.appendChild(a);
             } else {
               const span = document.createElement('span');
-              span.ariaLabel = item.label;
+              span.setAttribute('aria-label', `${item.label} not configured`);
+              span.title = item.title;
               span.className =
-                'w-9 h-9 rounded-full inline-flex items-center justify-center bg-white/5 text-white/35 border border-white/10 cursor-default';
-              span.innerHTML = `<i class="${item.icon} text-sm" aria-hidden="true"></i>`;
+                'w-8 h-8 rounded-full inline-flex items-center justify-center bg-white/5 text-white/45 border border-white/15 cursor-default';
+              span.innerHTML = `<i class="${item.icon} text-xs" aria-hidden="true"></i>`;
               els.footerSocialLinks.appendChild(span);
             }
           });
