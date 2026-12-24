@@ -507,9 +507,9 @@
 
     <!-- Quiet Editorial Footer -->
     <footer class="border-t border-[#5D1B8C] bg-[#431067] text-ivory">
-      <div class="w-full lg:max-w-[96%] 2xl:max-w-[94%] mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col lg:flex-row items-center justify-between gap-6 lg:gap-4">
-        <div class="flex flex-col items-center sm:items-start md:grid md:grid-cols-[auto_auto_auto] md:grid-rows-[auto_auto] md:content-start md:items-start md:gap-x-6 lg:gap-x-8 md:gap-y-0 gap-3 text-center sm:text-left">
-          <div class="inline-flex items-center gap-3 md:col-start-1 md:row-start-1">
+      <div class="w-full lg:max-w-[96%] 2xl:max-w-[94%] mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col gap-7 md:grid md:grid-cols-2 md:gap-x-8 md:gap-y-6 lg:flex lg:flex-row lg:items-start lg:justify-between lg:gap-8 xl:gap-12">
+        <div class="flex flex-col items-center md:items-start gap-3.5 text-center md:text-left shrink-0">
+          <div class="inline-flex items-center gap-3">
             <img
               src="/assets/aistudio/Polished_Gold_Celtic_Knot_Emblem__1__f63ff82e.png"
               alt="Neydhal Clothing logo"
@@ -517,27 +517,28 @@
             />
             <span class="font-display text-xl sm:text-2xl font-semibold text-white whitespace-nowrap">Neydhal Clothing</span>
           </div>
-          <div id="footer-social-links" class="flex flex-wrap items-center justify-center sm:justify-start gap-2.5 md:col-start-1 md:row-start-2 md:self-start md:mt-2" aria-label="Social Media &amp; Contact Handles"></div>
-          <nav aria-label="Store Policies" class="order-4 md:order-none mt-2 pt-3 border-t border-white/20 sm:ml-[68px] md:ml-0 md:mt-0 md:pt-0.5 md:pb-0.5 md:border-t-0 md:border-l md:border-white/25 md:pl-6 lg:pl-8 md:col-start-3 md:row-start-1 md:row-span-2 md:self-stretch flex flex-col items-center sm:items-start gap-1.5 text-xs text-ivory/85">
-            <h3 class="text-[11px] font-semibold uppercase tracking-[0.14em] text-gold-soft mb-0.5">Help</h3>
-            <a href="/policies.html?tab=terms" class="hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Terms &amp; Conditions</a>
-            <a href="/policies.html?tab=returns" class="hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Return &amp; Refund Policy</a>
-            <a href="/policies.html?tab=shipping" class="hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Shipping Policy</a>
-            <a href="/policies.html?tab=privacy" class="hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Privacy Policy</a>
-          </nav>
+          <div id="footer-social-links" role="group" class="flex flex-wrap items-center justify-center md:justify-start gap-2.5" aria-label="Social Media &amp; Contact Handles"></div>
         </div>
-        <div class="flex flex-col items-center sm:items-end gap-3 text-xs text-ivory/85">
-          <div class="flex flex-wrap items-center justify-center sm:justify-end gap-2.5">
-            <button
-              id="nc-footer-pwa-install-btn"
-              type="button"
-              aria-label="Install Neydhal Clothing App"
-              class="hidden inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#2F094B] bg-gold-soft hover:bg-[#EDD090] rounded-lg shadow-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white cursor-pointer"
-            >
-              <i class="fa-solid fa-mobile-screen-button text-[11px]" aria-hidden="true"></i>
-              <span>Install App</span>
-            </button>
-          </div>
+        <div id="footer-store-info" data-footer-slot="inline" aria-label="Store Address &amp; Contact Information" class="hidden"></div>
+        <div class="w-full md:col-span-2 lg:col-span-1 lg:w-auto flex flex-col items-center md:items-start gap-4 pt-5 md:pt-5 lg:pt-0 border-t border-white/20 lg:border-t-0 lg:border-l lg:border-white/20 lg:pl-8 xl:pl-12 shrink-0">
+          <nav aria-label="Store Policies" class="w-full max-w-[340px] md:max-w-none flex flex-col items-center md:items-start gap-2 text-xs text-ivory/90">
+            <h3 class="text-[11px] font-semibold uppercase tracking-[0.14em] text-gold-soft">Help</h3>
+            <div class="grid grid-cols-1 min-[360px]:grid-cols-2 md:flex md:flex-wrap lg:flex-col gap-x-6 gap-y-1.5 md:gap-x-7 lg:gap-y-1.5 text-center md:text-left">
+              <a href="/policies.html?tab=terms" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Terms &amp; Conditions</a>
+              <a href="/policies.html?tab=returns" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Return &amp; Refund Policy</a>
+              <a href="/policies.html?tab=shipping" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Shipping Policy</a>
+              <a href="/policies.html?tab=privacy" class="py-0.5 hover:text-gold-soft underline-offset-4 hover:underline transition-colors whitespace-nowrap">Privacy Policy</a>
+            </div>
+          </nav>
+          <button
+            id="nc-footer-pwa-install-btn"
+            type="button"
+            aria-label="Install Neydhal Clothing App"
+            class="hidden inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#2F094B] bg-gold-soft hover:bg-[#EDD090] rounded-lg shadow-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white cursor-pointer"
+          >
+            <i class="fa-solid fa-mobile-screen-button text-[11px]" aria-hidden="true"></i>
+            <span>Install App</span>
+          </button>
         </div>
       </div>
       <div class="border-t border-white/15 bg-[#370B56]/60">
