@@ -30,9 +30,13 @@
     pushSupported: false,
     pushConfigured: false,
     pushSubscribed: false,
+    pushCheckDone: false,
     pushPermission: typeof Notification !== 'undefined' ? Notification.permission : 'default',
     pushBusy: false,
     pushPublicKey: '',
+    pushGateError: '',
+    pushGateOpen: false,
+    signingOutFromGate: false,
     offline: typeof navigator !== 'undefined' && navigator.onLine === false,
     seenAtMs: 0,
     clearedAtMs: 0,
@@ -612,6 +616,7 @@
   async function refreshPushStatus() {
     detectEnvironment();
     if (!state.pushSupported || !state.swRegistration) {
+      state.pushCheckDone = true;
       renderAll();
       return;
     }
@@ -634,10 +639,10 @@
           fetch('/api/store/push/subscribe', {
             method: 'POST',
             credentials: 'same-origin',
-            headers: {
+            headers: getCustomerAuthHeaders({
               'Content-Type': 'application/json',
               'X-Requested-With': 'XMLHttpRequest',
-            },
+            }),
             body: JSON.stringify({ subscription: existingSub.toJSON() }),
           })
             .then(function (r) {
@@ -650,6 +655,8 @@
       }
     } catch {
       // keep existing status
+    } finally {
+      state.pushCheckDone = true;
     }
     try {
       window.dispatchEvent(new CustomEvent('nc:push-status-changed', {
@@ -684,6 +691,7 @@
     }
 
     state.pushBusy = true;
+    state.pushGateError = '';
     renderAll();
     try {
       var permission = Notification.permission;
@@ -691,8 +699,16 @@
         permission = await Notification.requestPermission();
       }
       state.pushPermission = permission;
+      if (permission === 'denied') {
+        state.pushGateError =
+          'Notifications are blocked in your browser settings. Please click the lock/site-settings icon beside the web address, allow Notifications, then tap the button below to verify.';
+        showTransientFeedback('Notification permission is blocked. Please allow notifications in browser settings.');
+        return;
+      }
       if (permission !== 'granted') {
-        showTransientFeedback('Notification permission was not granted. Please allow notifications in browser settings.');
+        state.pushGateError =
+          'Please click "Allow" on the browser notification prompt to receive instant order updates and continue.';
+        showTransientFeedback('Notification permission was not granted. Please allow notifications to continue.');
         return;
       }
 
@@ -705,6 +721,7 @@
         }
       }
       if (!state.pushPublicKey) {
+        state.pushGateError = 'Push alerts are temporarily unavailable on the server. Please try again shortly.';
         showTransientFeedback('Push alerts are currently unavailable on the server.');
         return;
       }
@@ -719,10 +736,11 @@
 
       var saveRes = await fetch('/api/store/push/subscribe', {
         method: 'POST',
-        headers: {
+        credentials: 'same-origin',
+        headers: getCustomerAuthHeaders({
           'Content-Type': 'application/json',
           'X-Requested-With': 'XMLHttpRequest',
-        },
+        }),
         body: JSON.stringify({ subscription: sub.toJSON() }),
       });
 
@@ -732,10 +750,12 @@
 
       state.pushSubscribed = true;
       state.pushConfigured = true;
+      state.pushGateError = '';
       playNotificationChime(true);
-      showTransientFeedback('Web Push enabled for Order Updates (Confirmed, Dispatched, Refunds), New Stock & Notice Board alerts.');
+      showTransientFeedback('Web Push enabled for instant Order Updates (Confirmed, Dispatched, Refunds), New Stock & Notice Board alerts.');
     } catch (err) {
-      showTransientFeedback((err && err.message) || 'Could not enable Web Push right now.');
+      state.pushGateError = (err && err.message) || 'Could not enable Web Push right now. Please try again.';
+      showTransientFeedback(state.pushGateError);
     } finally {
       state.pushBusy = false;
       try {
@@ -1238,9 +1258,162 @@
     banner.classList.toggle('hidden', !state.offline);
   }
 
+  function shouldShowMandatoryPushGate() {
+    if (!state.isSignedIn || !state.authCustomerId) return false;
+    if (!state.pushCheckDone) return false;
+    var pathname = (window.location.pathname || '').toLowerCase();
+    if (pathname === '/policies.html' || pathname === '/policies') return false;
+    if (state.pushSubscribed && state.pushPermission === 'granted') return false;
+    // Handle iPhone/iPad Safari non-standalone explicitly with Add to Home Screen instructions
+    if (state.isIos && !state.isStandalone) return true;
+    // Avoid permanently trapping customers on legacy browsers/WebViews lacking Web Push APIs
+    if (!state.pushSupported) return false;
+    // Avoid permanently trapping customers if server VAPID keys are not configured
+    if (!state.pushConfigured && !state.pushPublicKey) return false;
+    return true;
+  }
+
+  function getCustomerAuthHeaders(extra) {
+    var headers = Object.assign({}, extra || {});
+    try {
+      var bearer = String(window.sessionStorage.getItem('nc_cust_bearer_v1') || '').trim();
+      if (bearer && !headers.Authorization) {
+        headers.Authorization = 'Bearer ' + bearer;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return headers;
+  }
+
+  async function handleSignOutFromPushGate() {
+    if (state.signingOutFromGate) return;
+    state.signingOutFromGate = true;
+    renderMandatoryPushModal();
+    try {
+      await fetch('/api/customer/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getCustomerAuthHeaders({ 'X-Requested-With': 'XMLHttpRequest' }),
+      });
+    } catch {
+      // continue clearing client state
+    }
+    try {
+      window.sessionStorage.removeItem('nc_cust_bearer_v1');
+      window.localStorage.removeItem('neydhal_customer_orders_v1');
+      window.localStorage.removeItem('ananta_couture_wishlist_v1');
+      window.localStorage.removeItem('nc_wishlist_synced_customer_v1');
+      window.localStorage.removeItem('nc_guest_wishlist_dirty_v1');
+    } catch {
+      // ignore storage errors
+    }
+    if (window.NeydhalAccountBag && typeof window.NeydhalAccountBag.clearLocalOnLogout === 'function') {
+      try {
+        window.NeydhalAccountBag.clearLocalOnLogout();
+      } catch {
+        // ignore bag clear errors
+      }
+    }
+    clearPrivateOrderState();
+    state.pushGateError = '';
+    state.signingOutFromGate = false;
+    try {
+      window.dispatchEvent(
+        new CustomEvent('nc:customer-auth-updated', { detail: { authenticated: false, customer: null } })
+      );
+    } catch {
+      // ignore event errors
+    }
+    var pathname = (window.location.pathname || '').toLowerCase();
+    if (pathname === '/my-account.html' || pathname === '/my-orders.html') {
+      window.location.href = '/index.html';
+      return;
+    }
+    renderAll();
+  }
+
+  function renderMandatoryPushModal() {
+    var modal = document.getElementById('nc-mandatory-push-modal');
+    if (!modal) return;
+
+    var shouldShow = shouldShowMandatoryPushGate();
+    state.pushGateOpen = shouldShow;
+    modal.classList.toggle('hidden', !shouldShow);
+
+    if (shouldShow) {
+      document.documentElement.classList.add('overflow-hidden');
+      document.body.classList.add('overflow-hidden');
+    } else {
+      document.documentElement.classList.remove('overflow-hidden');
+      document.body.classList.remove('overflow-hidden');
+      return;
+    }
+
+    var bodyEl = document.getElementById('nc-mandatory-push-status-box');
+    var primaryBtn = document.getElementById('nc-mandatory-push-enable-btn');
+    var errorEl = document.getElementById('nc-mandatory-push-error');
+    var signoutBtn = document.getElementById('nc-mandatory-push-signout-btn');
+
+    var needsIosInstall = state.isIos && !state.isStandalone;
+    var isDenied = !needsIosInstall && state.pushPermission === 'denied';
+
+    if (bodyEl) {
+      if (needsIosInstall) {
+        bodyEl.innerHTML =
+          '<div class="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 leading-relaxed space-y-1.5">' +
+          '<p class="font-bold">Action Needed on iPhone / iPad</p>' +
+          '<p>iOS requires adding Neydhal Clothing to your Home Screen before enabling instant Web Push order alerts:</p>' +
+          '<ol class="list-decimal pl-4 space-y-0.5 text-[11px]">' +
+          '<li>Tap the <strong>Share</strong> button in Safari.</li>' +
+          '<li>Choose <strong>Add to Home Screen</strong>.</li>' +
+          '<li>Open the installed Neydhal app and allow notifications.</li>' +
+          '</ol>' +
+          '</div>';
+      } else if (isDenied) {
+        bodyEl.innerHTML =
+          '<div class="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 leading-relaxed space-y-1.5">' +
+          '<p class="font-bold">Notifications Are Currently Blocked</p>' +
+          '<p>To enable instant order alerts, open your browser site settings (click the lock or tune icon beside the web address), change <strong>Notifications</strong> to <strong>Allow</strong>, then click the button below.</p>' +
+          '</div>';
+      } else {
+        bodyEl.innerHTML = '';
+      }
+    }
+
+    if (errorEl) {
+      if (state.pushGateError) {
+        errorEl.textContent = state.pushGateError;
+        errorEl.classList.remove('hidden');
+      } else {
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+      }
+    }
+
+    if (primaryBtn) {
+      primaryBtn.disabled = state.pushBusy;
+      if (needsIosInstall) {
+        primaryBtn.textContent = 'Show Install Instructions';
+      } else if (state.pushBusy) {
+        primaryBtn.textContent = 'Enabling Notifications...';
+      } else if (isDenied) {
+        primaryBtn.textContent = "I've Allowed — Verify & Continue";
+      } else {
+        primaryBtn.textContent = 'Enable Order Notifications';
+      }
+    }
+
+    if (signoutBtn) {
+      signoutBtn.disabled = state.signingOutFromGate;
+      signoutBtn.textContent = state.signingOutFromGate ? 'Signing out...' : 'Sign out instead';
+    }
+  }
+
   function renderAll() {
     renderHeaderBadges();
     renderOfflineBanner();
+    renderMandatoryPushModal();
     if (state.drawerOpen) {
       renderDrawerContent();
     }
@@ -1292,10 +1465,66 @@
       document.body.appendChild(drawer);
     }
 
+    if (!document.getElementById('nc-mandatory-push-modal')) {
+      var gateModal = document.createElement('div');
+      gateModal.id = 'nc-mandatory-push-modal';
+      gateModal.className =
+        'hidden fixed inset-0 z-[90] flex items-center justify-center p-4 bg-[#1B1323]/75 backdrop-blur-sm';
+      gateModal.setAttribute('role', 'dialog');
+      gateModal.setAttribute('aria-modal', 'true');
+      gateModal.setAttribute('aria-labelledby', 'nc-mandatory-push-title');
+      gateModal.innerHTML =
+        '<div class="relative z-10 w-full max-w-md bg-white rounded-2xl border border-[#431067]/20 shadow-2xl overflow-hidden">' +
+        '<div class="bg-[#431067] px-5 py-4 text-white flex items-center gap-3">' +
+        '<div class="w-11 h-11 rounded-xl bg-white/15 border border-[#E6C77A]/50 flex items-center justify-center shrink-0">' +
+        '<svg class="w-5 h-5 text-[#E6C77A]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>' +
+        '<path d="M13.73 21a2 2 0 0 1-3.46 0"></path>' +
+        '</svg>' +
+        '</div>' +
+        '<div class="min-w-0">' +
+        '<p class="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#E6C77A]">Required for Customers</p>' +
+        '<h2 id="nc-mandatory-push-title" class="text-base sm:text-lg font-bold leading-snug">Enable Order Notifications</h2>' +
+        '</div>' +
+        '</div>' +
+        '<div class="px-5 py-5 space-y-4 bg-[#FAF7FC]/40">' +
+        '<p class="text-xs sm:text-[13px] text-[#35293F] leading-relaxed">' +
+        'To continue using your <strong>Neydhal Clothing</strong> account, please enable Web Push notifications so you receive <strong>instant order-related notifications</strong> directly on this device.' +
+        '</p>' +
+        '<ul class="space-y-2 text-xs text-[#3D3147]">' +
+        '<li class="flex items-start gap-2.5">' +
+        '<span class="mt-0.5 w-4 h-4 rounded-full bg-emerald-100 text-emerald-800 inline-flex items-center justify-center text-[10px] font-bold shrink-0">&#10003;</span>' +
+        '<span><strong>Instant Order Confirmation</strong> &amp; payment receipt alerts</span>' +
+        '</li>' +
+        '<li class="flex items-start gap-2.5">' +
+        '<span class="mt-0.5 w-4 h-4 rounded-full bg-emerald-100 text-emerald-800 inline-flex items-center justify-center text-[10px] font-bold shrink-0">&#10003;</span>' +
+        '<span><strong>Dispatch &amp; Courier Tracking</strong> updates as your parcel moves</span>' +
+        '</li>' +
+        '<li class="flex items-start gap-2.5">' +
+        '<span class="mt-0.5 w-4 h-4 rounded-full bg-emerald-100 text-emerald-800 inline-flex items-center justify-center text-[10px] font-bold shrink-0">&#10003;</span>' +
+        '<span><strong>Cancellation &amp; Refund Status</strong> updates in real time</span>' +
+        '</li>' +
+        '</ul>' +
+        '<div id="nc-mandatory-push-status-box"></div>' +
+        '<p id="nc-mandatory-push-error" class="hidden text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 leading-relaxed"></p>' +
+        '<button id="nc-mandatory-push-enable-btn" type="button" data-nc-action="mandatory-enable-push" class="w-full py-3 px-4 rounded-xl bg-[#431067] hover:bg-[#2F094B] text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed">' +
+        'Enable Order Notifications' +
+        '</button>' +
+        '<div class="flex items-center justify-between gap-3 pt-1 border-t border-[#431067]/10">' +
+        '<span class="text-[11px] text-[#6B5D75]">Mandatory for account access</span>' +
+        '<button id="nc-mandatory-push-signout-btn" type="button" data-nc-action="mandatory-signout" class="text-[11px] font-semibold text-[#52465C] hover:text-rose-700 underline underline-offset-2 cursor-pointer disabled:opacity-50">' +
+        'Sign out instead' +
+        '</button>' +
+        '</div>' +
+        '</div>' +
+        '</div>';
+      document.body.appendChild(gateModal);
+    }
+
     if (!document.getElementById('nc-ios-install-modal')) {
       var modal = document.createElement('div');
       modal.id = 'nc-ios-install-modal';
-      modal.className = 'hidden fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4';
+      modal.className = 'hidden fixed inset-0 z-[95] flex items-end sm:items-center justify-center p-4';
       modal.innerHTML =
         '<div data-nc-action="close-ios-modal" class="fixed inset-0 bg-[#1B1323]/50"></div>' +
         '<div class="relative z-10 w-full max-w-md bg-white rounded-xl border border-[#431067]/20 shadow-2xl p-5 space-y-3">' +
@@ -1331,6 +1560,10 @@
         clearAllNotifications();
       } else if (act === 'close-ios-modal') {
         closeIosInstallModal();
+      } else if (act === 'mandatory-enable-push') {
+        handleEnablePush();
+      } else if (act === 'mandatory-signout') {
+        handleSignOutFromPushGate();
       }
       return;
     }
@@ -1549,6 +1782,9 @@
       loadOrderPrefsForCustomer(nextCustomerId);
       renderAll();
       fetchOrderNotifications(true, false);
+      if (state.swRegistration) {
+        void refreshPushStatus();
+      }
     });
 
     window.addEventListener('nc:order-push-received', function () {
@@ -1578,7 +1814,17 @@
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') {
         fetchLatestNotifications(false, true);
-        if (state.isSignedIn) fetchOrderNotifications(false, true);
+        if (state.isSignedIn) {
+          fetchOrderNotifications(false, true);
+          if (state.pushGateOpen) {
+            detectEnvironment();
+            if (state.pushPermission === 'granted' && !state.pushSubscribed) {
+              void refreshPushStatus();
+            } else {
+              renderMandatoryPushModal();
+            }
+          }
+        }
       }
     });
 

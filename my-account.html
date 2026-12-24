@@ -295,7 +295,7 @@
               </div>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div class="grid grid-cols-1 gap-4">
               <div>
                 <label for="prof-whatsapp" class="block text-xs font-semibold text-stone-800 mb-1">WhatsApp Number *</label>
                 <input
@@ -303,15 +303,6 @@
                   type="tel"
                   required
                   class="w-full px-3.5 py-2.5 text-sm tabular-nums bg-ivory border border-stonewarm rounded-lg focus:outline-none focus:ring-2 focus:ring-[#431067]/30 focus:border-[#431067]"
-                />
-              </div>
-              <div>
-                <label for="prof-upi" class="block text-xs font-semibold text-stone-800 mb-1">UPI Number / UPI ID *</label>
-                <input
-                  id="prof-upi"
-                  type="text"
-                  required
-                  class="w-full px-3.5 py-2.5 text-sm bg-ivory border border-stonewarm rounded-lg focus:outline-none focus:ring-2 focus:ring-[#431067]/30 focus:border-[#431067]"
                 />
               </div>
             </div>
@@ -955,8 +946,8 @@
         const profName = document.getElementById('prof-full-name');
         const profEmail = document.getElementById('prof-email');
         const profWhatsapp = document.getElementById('prof-whatsapp');
-        const profUpi = document.getElementById('prof-upi');
         const profSameUpi = document.getElementById('prof-same-upi');
+        let savedUpiNumber = '';
         const profSaveBtn = document.getElementById('prof-save-btn');
         const profErr = document.getElementById('profile-error-msg');
         const profOk = document.getElementById('profile-success-msg');
@@ -1390,13 +1381,11 @@
           profName.value = customer.fullName || '';
           profEmail.value = customer.email || '';
           profWhatsapp.value = customer.whatsappNumber || '';
-          profUpi.value = customer.upiNumber || '';
+          savedUpiNumber = customer.upiNumber || '';
 
           const sameAsWa =
             Boolean(customer.whatsappNumber) && customer.upiNumber === customer.whatsappNumber;
           profSameUpi.checked = sameAsWa;
-          profUpi.readOnly = sameAsWa;
-          profUpi.classList.toggle('bg-sand/60', sameAsWa);
 
           if (recoveryPinStatusBadge) {
             if (customer.hasRecoveryPin) {
@@ -1415,23 +1404,6 @@
           renderSavedAddresses(customer.savedAddresses || []);
         }
 
-        profSameUpi.addEventListener('change', () => {
-          if (profSameUpi.checked) {
-            profUpi.value = profWhatsapp.value.trim();
-            profUpi.readOnly = true;
-            profUpi.classList.add('bg-sand/60');
-          } else {
-            profUpi.readOnly = false;
-            profUpi.classList.remove('bg-sand/60');
-          }
-        });
-
-        profWhatsapp.addEventListener('input', () => {
-          if (profSameUpi.checked) {
-            profUpi.value = profWhatsapp.value.trim();
-          }
-        });
-
         profileForm.addEventListener('submit', async (e) => {
           e.preventDefault();
           profErr.classList.add('hidden');
@@ -1449,7 +1421,9 @@
                 fullName: profName.value.trim(),
                 email: profEmail.value.trim(),
                 whatsappNumber: profWhatsapp.value.trim(),
-                upiNumber: profSameUpi.checked ? profWhatsapp.value.trim() : profUpi.value.trim(),
+                upiNumber: profSameUpi.checked
+                  ? profWhatsapp.value.trim()
+                  : savedUpiNumber || profWhatsapp.value.trim(),
                 useBothForCheckout: true,
               }),
             });
