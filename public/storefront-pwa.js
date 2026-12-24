@@ -9,6 +9,8 @@
   var SOUND_KEY = 'neydhal_customer_notif_sound_v1';
   var ORDER_SEEN_PREFIX = 'neydhal_order_notif_seen_at_v1:';
   var ORDER_CLEARED_PREFIX = 'neydhal_order_notif_cleared_at_v1:';
+  var PUSH_GATE_SNOOZE_KEY_PREFIX = 'neydhal_push_gate_snooze_until_v1:';
+  var PUSH_GATE_SNOOZE_MS = 30 * 60 * 1000; // 30 minutes
 
   var state = {
     notifications: [],
@@ -36,6 +38,7 @@
     pushPublicKey: '',
     pushGateError: '',
     pushGateOpen: false,
+    pushGateReminderTimer: null,
     signingOutFromGate: false,
     offline: typeof navigator !== 'undefined' && navigator.onLine === false,
     seenAtMs: 0,
@@ -751,6 +754,7 @@
       state.pushSubscribed = true;
       state.pushConfigured = true;
       state.pushGateError = '';
+      clearPushGateSnooze(state.authCustomerId);
       playNotificationChime(true);
       showTransientFeedback('Web Push enabled for instant Order Updates (Confirmed, Dispatched, Refunds), New Stock & Notice Board alerts.');
     } catch (err) {
@@ -1258,18 +1262,89 @@
     banner.classList.toggle('hidden', !state.offline);
   }
 
+  function getPushGateSnoozeUntil(customerId) {
+    var id = String(customerId || '').trim();
+    if (!id) return 0;
+    var raw = Number(safeGetStorage(PUSH_GATE_SNOOZE_KEY_PREFIX + id) || 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }
+
+  function clearPushGateReminderTimer() {
+    if (state.pushGateReminderTimer) {
+      window.clearTimeout(state.pushGateReminderTimer);
+      state.pushGateReminderTimer = null;
+    }
+  }
+
+  function clearPushGateSnooze(customerId) {
+    var id = String(customerId || '').trim();
+    clearPushGateReminderTimer();
+    if (!id) return;
+    try {
+      window.localStorage.removeItem(PUSH_GATE_SNOOZE_KEY_PREFIX + id);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function schedulePushGateReminder(remainingMs) {
+    clearPushGateReminderTimer();
+    var delay = Number(remainingMs);
+    if (!Number.isFinite(delay) || delay <= 0) return;
+    state.pushGateReminderTimer = window.setTimeout(function () {
+      state.pushGateReminderTimer = null;
+      if (!state.isSignedIn || !state.authCustomerId) return;
+      clearPushGateSnooze(state.authCustomerId);
+      detectEnvironment();
+      if (!(state.pushSubscribed && state.pushPermission === 'granted')) {
+        state.pushGateError = '';
+        renderMandatoryPushModal();
+        if (state.pushGateOpen) {
+          playNotificationChime(false);
+          showTransientFeedback('Reminder: Please enable Web Push notifications for instant order-related updates.');
+        }
+      }
+    }, delay);
+  }
+
+  function handleSnoozePushGate() {
+    if (!state.isSignedIn || !state.authCustomerId) return;
+    var until = Date.now() + PUSH_GATE_SNOOZE_MS;
+    safeSetStorage(PUSH_GATE_SNOOZE_KEY_PREFIX + state.authCustomerId, String(until));
+    state.pushGateError = '';
+    schedulePushGateReminder(PUSH_GATE_SNOOZE_MS);
+    renderMandatoryPushModal();
+    showTransientFeedback('Reminder set: We will intimate you again in 30 minutes to enable order notifications.');
+  }
+
   function shouldShowMandatoryPushGate() {
-    if (!state.isSignedIn || !state.authCustomerId) return false;
+    if (!state.isSignedIn || !state.authCustomerId) {
+      clearPushGateReminderTimer();
+      return false;
+    }
     if (!state.pushCheckDone) return false;
     var pathname = (window.location.pathname || '').toLowerCase();
     if (pathname === '/policies.html' || pathname === '/policies') return false;
-    if (state.pushSubscribed && state.pushPermission === 'granted') return false;
+    if (state.pushSubscribed && state.pushPermission === 'granted') {
+      clearPushGateSnooze(state.authCustomerId);
+      return false;
+    }
     // Handle iPhone/iPad Safari non-standalone explicitly with Add to Home Screen instructions
-    if (state.isIos && !state.isStandalone) return true;
-    // Avoid permanently trapping customers on legacy browsers/WebViews lacking Web Push APIs
-    if (!state.pushSupported) return false;
-    // Avoid permanently trapping customers if server VAPID keys are not configured
-    if (!state.pushConfigured && !state.pushPublicKey) return false;
+    if (!(state.isIos && !state.isStandalone)) {
+      // Avoid permanently trapping customers on legacy browsers/WebViews lacking Web Push APIs
+      if (!state.pushSupported) return false;
+      // Avoid permanently trapping customers if server VAPID keys are not configured
+      if (!state.pushConfigured && !state.pushPublicKey) return false;
+    }
+    var snoozeUntil = getPushGateSnoozeUntil(state.authCustomerId);
+    if (snoozeUntil > 0) {
+      var remaining = snoozeUntil - Date.now();
+      if (remaining > 0) {
+        schedulePushGateReminder(remaining);
+        return false;
+      }
+      clearPushGateSnooze(state.authCustomerId);
+    }
     return true;
   }
 
@@ -1510,8 +1585,14 @@
         '<button id="nc-mandatory-push-enable-btn" type="button" data-nc-action="mandatory-enable-push" class="w-full py-3 px-4 rounded-xl bg-[#431067] hover:bg-[#2F094B] text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed">' +
         'Enable Order Notifications' +
         '</button>' +
+        '<button id="nc-mandatory-push-later-btn" type="button" data-nc-action="mandatory-snooze-push" class="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-[#FAF7FC] text-[#431067] border border-[#431067]/25 text-xs sm:text-sm font-semibold transition-colors cursor-pointer">' +
+        'Do it later (Remind me in 30 mins)' +
+        '</button>' +
+        '<p class="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 leading-relaxed text-center">' +
+        '<strong>Disclaimer:</strong> Web Push is required for instant order updates. If you choose <em>Do it later</em>, we will remind you again after <strong>30 minutes</strong>.' +
+        '</p>' +
         '<div class="flex items-center justify-between gap-3 pt-1 border-t border-[#431067]/10">' +
-        '<span class="text-[11px] text-[#6B5D75]">Mandatory for account access</span>' +
+        '<span class="text-[11px] text-[#6B5D75]">Required for instant order updates</span>' +
         '<button id="nc-mandatory-push-signout-btn" type="button" data-nc-action="mandatory-signout" class="text-[11px] font-semibold text-[#52465C] hover:text-rose-700 underline underline-offset-2 cursor-pointer disabled:opacity-50">' +
         'Sign out instead' +
         '</button>' +
@@ -1562,6 +1643,8 @@
         closeIosInstallModal();
       } else if (act === 'mandatory-enable-push') {
         handleEnablePush();
+      } else if (act === 'mandatory-snooze-push') {
+        handleSnoozePushGate();
       } else if (act === 'mandatory-signout') {
         handleSignOutFromPushGate();
       }
@@ -1808,6 +1891,12 @@
     window.addEventListener('storage', function (e) {
       if (e && e.key === 'ananta_couture_notices_v1') {
         fetchLatestNotifications(true, false);
+      } else if (
+        e &&
+        state.authCustomerId &&
+        e.key === PUSH_GATE_SNOOZE_KEY_PREFIX + state.authCustomerId
+      ) {
+        renderMandatoryPushModal();
       }
     });
 
@@ -1816,13 +1905,11 @@
         fetchLatestNotifications(false, true);
         if (state.isSignedIn) {
           fetchOrderNotifications(false, true);
-          if (state.pushGateOpen) {
-            detectEnvironment();
-            if (state.pushPermission === 'granted' && !state.pushSubscribed) {
-              void refreshPushStatus();
-            } else {
-              renderMandatoryPushModal();
-            }
+          detectEnvironment();
+          if (state.pushPermission === 'granted' && !state.pushSubscribed) {
+            void refreshPushStatus();
+          } else {
+            renderMandatoryPushModal();
           }
         }
       }
